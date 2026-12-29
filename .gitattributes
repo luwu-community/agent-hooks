@@ -1,0 +1,3 @@
+# GitHub has no Luwu highlighting, and Luau is the closest language
+*.luwu linguist-language=Luau
+*.luwon linguist-language=Luau

@@ -46,6 +46,18 @@ a branch with `lua_pusherror`, only an `// allow(structured-error): <why>` comme
 `// TODO: replace with Error.<Variant> in try-expressions` comment does too. Run
 `rg "TODO: replace with Error\."` to find them all.
 
+### When a rule stops an agent
+
+The [house-rules pages](https://github.com/luwu-community/house-rules#the-rules) explain each rule. The hooks decide what happens when an agent breaks one:
+
+- **The edit is refused:** most C++ rules, `copied-code`, `long-function`, and `crowded-struct` for types with more than 30 fields. A `Bash`
+  command can't be refused for this, and the agent hears about the problem right after the command.
+- **The agent hears about it right after the edit:** `similar-code`.
+- **The agent hears about it when it finishes:** prose rules, the rules for Luwu code, C++ rules marked "less certain", `repeated-message`, and
+  `crowded-struct` in C++ for types with 21 to 30 fields. A problem that's fixed by then isn't mentioned.
+
+C++ and size rules only look at what the agent changed. Older problems and moved code aren't flagged.
+
 ### Luwu branches and their pipeline files
 
 Two checks in `hooks/pipeline.luwu` look at Luwu's git branches after a command runs. They only run in a checkout that has the
