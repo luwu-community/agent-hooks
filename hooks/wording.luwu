@@ -1,0 +1,662 @@
+--[=[
+    Decides who wrote a sentence on the Luwu website, in an RFC, or in a code comment. Git can't say, because agents commit as
+    the user. Claude Code's transcripts can: they have every edit an agent made and every message the user typed. The hooks
+    refuse to change a person's wording:
+
+    - on the website, everything except what a transcript shows an agent writing first;
+    - in an RFC, everything when people wrote it, and otherwise the same as on the website;
+    - in code, the comments that `comments.luwu` recognizes.
+]=]
+-- allow-file(ascii): matches words in transcripts, whose bytes past ASCII stay as they are
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const str = require("@std/str")
+const comments = require("./comments")
+const config = require("@checks/shared/config")
+const extract = require("@checks/prose/extract")
+const origins = require("@checks/copies/origins")
+const pending = require("./pending")
+const projects = require("@checks/copies/projects")
+const rfcs = require("./rfcs")
+const sentences = require("@checks/prose/sentences")
+const settings = require("./settings")
+
+const Luwon = serialization.Luwon
+
+const TRANSCRIPTS = settings.TRANSCRIPTS
+const REVIEWS = config.REVIEWS
+const RECORDS = settings.RECORDS
+--[=[
+    One line for each run of words a transcript has: the words, a tab, who had it first, a tab, and when. Everyone is recorded,
+    because an agent that repeats the user's words would look like their author once the older transcript is gone.
+]=]
+const FIRST_SEEN = `{RECORDS}/wording.tsv`
+--- One line for each request of the user that allows changes to a file: the file, a tab, the time, a tab, and the request
+const PERMITS = `{RECORDS}/wording-permits.tsv`
+
+--- A shorter run of words says too little about who wrote it
+const MIN_WORDS = 4
+--- How many words of a run the search in the transcripts uses. The rest is compared afterwards.
+const SEARCHED_WORDS = 7
+--- How many runs one search looks for
+const SEARCHED_RUNS = 150
+--- How long the user's request allows changes to a file, in seconds
+const PERMIT_SECONDS = 12 * 60 * 60
+--- What can be between two words in a transcript: punctuation, and escapes such as `\n` and `\z`
+const GAP = "(?:\\\\+[nzrt]|[^a-zA-Z0-9])+"
+--- A file whose last commit is older than this many seconds wasn't committed by the command that just ran
+const LONGEST_COMMAND = 10 * 60
+--- The most sentences shown in one message
+const MAX_SHOWN = 6
+
+--- The name noted for a sentence of the user's that a command changed
+export RULE = "user-wording"
+
+type Words = { string }
+
+--- The lowercase words between two pieces of inline code, such as "gives the name of"
+type Key = string
+
+--- Some words on a page and where they are
+export type Run = {
+    key: Key,
+    --- the sentence it's in. Inline code reads `CODE`.
+    sentence: string,
+    --- the line its paragraph starts on
+    line: number,
+}
+
+--- Who had a run of words first. `Earlier` is a file that already had it when an agent read the file.
+export type Author = "Agent" | "User" | "Chosen" | "Earlier" | "Unrecorded"
+
+--- Whose wording a check protects
+type Kind = "Page" | "Rfc" | "Comment"
+
+--- A file with wording to look after
+type Place = {
+    kind: Kind,
+    --- the folder that holds the files it could have been moved to
+    folder: string,
+    --- the checkout it's in
+    root: string,
+    --- the file in that checkout
+    path: string,
+    --- the name a permit has. It's the same in every worktree.
+    name: string,
+}
+
+const NOBODY: Author = "Unrecorded"
+--- What a message says about a comment by a person
+const COMMENT_SAYS: { [comments.Reason]: string } = {
+    Tagged = "a person's name is on the comment",
+    Credited = "git credits it to someone else, such as an upstream author or a contributor",
+    Personal = "it's in the first person or about upstream, and no transcript shows an agent writing it first",
+}
+--- What a message says about each author
+const SAYS: { [Author]: string } = {
+    Agent = "an agent wrote it",
+    User = "the user typed it in a message",
+    Chosen = "the user chose it in copyreview",
+    Earlier = "it was there before any recorded agent edit",
+    Unrecorded = "no transcript has it, so the user may have typed it into the file",
+}
+
+type Sighting = {
+    author: Author,
+    at: string,
+}
+--- Text from a transcript that has a space around each word
+type Said = {
+    author: Author,
+    at: string,
+    text: string,
+}
+type Sightings = { [Key]: Sighting? }
+type Authors = { [Key]: Author? }
+--- Why each run of words counts as a person's
+type Reasons = { [Key]: string? }
+
+--- A change to a file, as in `copies.luwu`
+type Change = {
+    path: string,
+    old: string,
+    new: string,
+}
+
+--- The part of a Claude Code transcript entry that says who wrote what
+type Entry = {
+    type: string?,
+    timestamp: string?,
+    isSidechain: boolean?,
+    origin: { kind: string? }?,
+    message: { content: unknown }?,
+}
+
+--- One piece of a message
+type Part = { type: string? }
+
+const function words_of(text: string): Words
+    const plain = text
+        :replace("\\z", " ")
+        :replace("\\n", " ")
+        :lowercase()
+    return {
+        for word in plain:gmatch("[%w\128-\255]+")
+        give word
+    }
+end
+
+--- The words of `text` with a space around each, for finding a [Key] in it
+const function spaced(text: string): string
+    return ` {table.concat(words_of(text), " ")} `
+end
+
+--- What the hooks look after in the file at `path`, or nil
+const function place_of(path: string): Place?
+    const site, page = config.website_page(path)
+    if site and page then
+        return {
+            kind = "Page",
+            folder = site,
+            root = fs.path.parent(site) or site,
+            path = `src/{page}`,
+            name = page,
+        }
+    end
+    const checkout, rfc = rfcs.place_of(path)
+    if checkout and rfc then
+        return {
+            kind = "Rfc",
+            folder = `{checkout}/rfcs`,
+            root = checkout,
+            path = rfc,
+            name = rfc,
+        }
+    end
+    return nil if not comments.is_watched(path)
+
+    const luwu = config.luwu_root(path)
+    const root = luwu or projects.repository_of(path) or return nil
+    const inner = config.inside(root, path) or return nil
+    const repository = if luwu then "luwu" else fs.path.child(root) or root
+    return {
+        kind = "Comment",
+        folder = root,
+        root = root,
+        path = inner,
+        name = `{repository}/{inner}`,
+    }
+end
+
+--- Whether the hooks look after the wording of the file at `path`
+export function is_watched(path: string): boolean
+    return place_of(path) ~= nil
+end
+
+--- `sentence` with a zero byte in place of the words that stand for inline code and quotes
+const function without_code_words(sentence: string): string
+    const text = sentence
+        :gsub("%f[%w]CODE%f[%W]", "\0")
+        :gsub("%f[%w]QUOTE%f[%W]", "\0")
+    return text
+end
+
+--- The runs of words in the wording of the file at `path`: the comments of code, and the prose of other files
+export function runs(path: string, content: string): { Run }
+    const is_prose = config.website_page(path) ~= nil or path:endswith(".md")
+    const paragraphs = if is_prose then extract.paragraphs(path, content) else extract.comments(path, content)
+    return {
+        for _, paragraph in paragraphs
+        for _, sentence in sentences.split(paragraph.text)
+        for part in without_code_words(sentence):gmatch("[^%z]+") do
+            const words = words_of(part)
+            continue if #words < MIN_WORDS
+
+            give {
+                key = table.concat(words, " "),
+                sentence = sentence,
+                line = paragraph.first,
+            }
+    }
+end
+
+--- Every string inside `value`, joined
+const function text_in(value: unknown): string
+    return value if type(value) == "string"
+    return "" if type(value) ~= "table"
+
+    const parts = {
+        for _, inner in value
+        give text_in(inner)
+    }
+    return table.concat(parts, " \n ")
+end
+
+--- Whether a message is the result of a tool
+const function has_result(content: unknown): boolean
+    return false if type(content) ~= "table"
+
+    for _, part in content do
+        const is_result = type(part) == "table" and (part :: Part).type == "tool_result" -- allow(cast): decoded JSON
+        return true if is_result
+    end
+    return false
+end
+
+--- Who wrote the text in a transcript entry
+const function author_of_entry(entry: Entry, content: unknown): Author
+    return "Agent" if entry.type == "assistant"
+
+    const is_typed = entry.origin ~= nil and entry.origin.kind == "human" and not entry.isSidechain
+    return if is_typed and not has_result(content) then "User" else "Earlier"
+end
+
+--- A regular expression for the first words of `words` in a transcript
+const function pattern_for(words: Words): string
+    return table.concat(words, GAP, 1, math.min(#words, SEARCHED_WORDS))
+end
+
+--[=[
+    The messages, tool calls, and tool results that match one of `patterns`. Searching over a gigabyte takes about a tenth of
+    a second.
+]=]
+const function search(patterns: { string }): { Said }
+    const args = { "--no-filename", "--no-line-number", "--ignore-case", "--glob", "*.jsonl" }
+    for _, pattern in patterns do
+        table.insert(args, "-e")
+        table.insert(args, pattern)
+    end
+    table.insert(args, TRANSCRIPTS)
+    const found = process.run(.{ program = "rg", args })
+    return {
+        for _, line in str.splitlines(found.stdout) do
+            const read, decoded = pcall(json.decode, line)
+            continue if not read or type(decoded) ~= "table"
+
+            const entry = decoded :: Entry -- allow(cast): JSON decodes to an untyped value
+            const at = entry.timestamp
+            const content = if entry.message then entry.message.content else nil
+            continue if not at or not content or not (entry.type is "assistant" | "user")
+
+            give {
+                author = author_of_entry(entry, content),
+                at = at,
+                text = spaced(text_in(content)),
+            }
+    }
+end
+
+--- Finds who had each of `keys` first
+const function sightings(keys: { Key }): Sightings
+    const said = search({ for _, key in keys give pattern_for(key:split(" ")) })
+    const found: Sightings = {}
+    for _, each in said do
+        for _, key in keys when each.text:contains(` {key} `) do
+            const known = found[key]
+            if known == nil or each.at < known.at then
+                found[key] = {
+                    author = each.author,
+                    at = each.at,
+                }
+            end
+        end
+    end
+    return found
+end
+
+type Item = {
+    id: string,
+    before: string?,
+    after: string?,
+}
+type Items = { Item }
+type Review = { items: Items }
+type Vote = {
+    verdict: string?,
+    note: string?,
+}
+
+--- The wording the user kept, accepted, or typed on the copyreview page, as one [spaced] text
+const function chosen_text(): string
+    const texts: { string } = {} -- allow(text-builder): the parts come from three places in a loop
+    return "" if not fs.path.exists(REVIEWS)
+
+    for _, folder in fs.dir.from(REVIEWS):list() do
+        const review = fs.file.try_read(`{folder}/review.luwon`) or continue
+        const decisions = fs.file.try_read(`{folder}/decisions.luwon`) or continue
+        -- allow(cast): Luwon decodes to an untyped value
+        const items = (Luwon.decode(review) :: Review).items
+        const votes = Luwon.decode(decisions) :: { [string]: Vote? } -- allow(cast): the same
+        for _, item in items when const vote = votes[item.id] do
+            table.insert(texts, vote.note or "")
+            if vote.verdict == "Accept" then
+                table.insert(texts, item.after or "")
+            elseif vote.verdict == "Deny" then
+                table.insert(texts, item.before or "")
+            end
+        end
+    end
+    return spaced(table.concat(texts, " \n "))
+end
+
+--- What the file spells each author like
+const AUTHORS: { [string]: Author? } = {
+    Agent = "Agent",
+    User = "User",
+    Earlier = "Earlier",
+}
+
+--- Who had each recorded run of words first
+const function recorded(): Authors
+    const text = fs.file.try_read(FIRST_SEEN) or ""
+    return {
+        for key, author in text:gmatch("([^\t\n]+)\t(%a+)\t[^\n]*")
+        give [key] = AUTHORS[author or ""]
+    }
+end
+
+--- Adds `text` to the end of the file at `path`
+const function append(path: string, text: string)
+    fs.dir.ensure(RECORDS, true)
+    if not fs.path.exists(path) then
+        fs.writefile(path, "")
+    end
+    fs.file.from(path):append(text)
+end
+
+--- Records who had each run of words first
+const function record(found: Sightings)
+    const lines = {
+        for key, sighting in found
+        when sighting ~= nil
+        give `{key}\t{sighting.author}\t{sighting.at}\n`
+    }
+    return if #lines == 0
+
+    append(FIRST_SEEN, table.concat(lines))
+end
+
+--- Who wrote each of `keys`. What the user chose stays theirs even when an agent wrote it first.
+export function authors(keys: { Key }): Authors
+    const known = recorded()
+    const read, chosen = pcall(chosen_text)
+    const chosen_words = if read and type(chosen) == "string" then chosen else ""
+    const found: Authors = {}
+    const unknown: { Key } = {}
+    for _, key in keys do
+        if chosen_words:contains(` {key} `) then
+            found[key] = "Chosen"
+        elseif const author = known[key] then
+            found[key] = author
+        else
+            table.insert(unknown, key)
+        end
+    end
+    for first = 1, #unknown, SEARCHED_RUNS do
+        const batch = table.move(unknown, first, math.min(first + SEARCHED_RUNS - 1, #unknown), 1, {}) -- copies the next runs
+        const seen = sightings(batch)
+        record(seen)
+        for _, key in batch do
+            const sighting = seen[key]
+            found[key] = if sighting then sighting.author else "Unrecorded"
+        end
+    end
+    return found
+end
+
+--- Whether the user typed `request` in a message in the last day
+const function was_typed(request: string): boolean
+    const words = words_of(request)
+    return false if #words < MIN_WORDS
+
+    const wanted = ` {table.concat(words, " ")} `
+    const yesterday = os.date("!%Y-%m-%dT%H:%M:%S", os.time() - 24 * 60 * 60)
+    for _, each in search({ pattern_for(words) }) when each.author == "User" and each.at > yesterday do
+        return true if each.text:contains(wanted)
+    end
+    return false
+end
+
+--- Allows changes to the wording of the file at `path` for a while, because the user asked for them in `request`. Gives what's wrong, or nil.
+export function permit(path: string, request: string): string?
+    const place = place_of(path) or return `the hooks don't look after the wording of {path}`
+    return "the user typed no message with those words in the last day. Quote the message word for word." if not was_typed(request)
+
+    append(PERMITS, `{place.name}\t{os.time()}\t{table.concat(words_of(request), " ")}\n`)
+    return nil
+end
+
+const function is_permitted(name: string): boolean
+    const text = fs.file.try_read(PERMITS) or ""
+    for allowed, at in text:gmatch("([^\t\n]+)\t(%d+)\t[^\n]*") do
+        const is_recent = os.time() - (tonumber(at) or 0) < PERMIT_SECONDS
+        return true if allowed == name and is_recent
+    end
+    return false
+end
+
+--- The words of every file in the folder of `place` that has the same kind of wording, except the one at `path`
+-- allow(methods): a place is a plain record that `place_of` builds in three shapes
+const function other_files(place: Place, path: string): string
+    -- reading every code file in a project would hold the edit up for seconds
+    return "" if place.kind == "Comment"
+
+    const extension = path:match("%.%a+$") or ""
+    const texts = {
+        for _, file in fs.listdir(place.folder, true)
+        when file ~= path and file:endswith(extension)
+        give fs.file.try_read(file) or ""
+    }
+    return spaced(table.concat(texts, "\n"))
+end
+
+--- What `change` removes from the wording of its file
+-- allow(methods): `Change` is the hooks' shared record, as in `copies.luwu`
+const function removed_runs(change: Change): { Run }
+    const kept = {
+        for _, run in runs(change.path, change.new)
+        give [run.key] = true
+    }
+    return {
+        for _, run in runs(change.path, change.old)
+        when not kept[run.key]
+        give run
+    }
+end
+
+const function keys_of(found: { Run }): { Key }
+    return { for _, run in found give run.key }
+end
+
+--- The comments a person wrote that `change` rewords, and why each one counts as theirs
+const function lost_comments(place: Place, change: Change, removed: { Run }): Reasons
+    const reworded = comments.reworded(change.old, change.new, removed)
+    return {} if #reworded == 0
+
+    const who = authors(keys_of(reworded))
+    const by_people = comments.by_people(place.root, place.path, change.old, reworded)
+    const reasons: Reasons = {}
+    for _, run in reworded do
+        const author = who[run.key] or NOBODY
+        const reason = by_people[run.key]
+        if author is "User" | "Chosen" then
+            reasons[run.key] = SAYS[author]
+        elseif reason and not (reason == "Personal" and author == "Agent") then
+            reasons[run.key] = COMMENT_SAYS[reason]
+        end
+    end
+    return reasons
+end
+
+--[=[
+    The wording on a page or in an RFC that `change` removes and that may be a person's, and why each run counts as theirs.
+    Wording that another file has was only moved.
+]=]
+const function lost_prose(place: Place, change: Change, removed: { Run }): Reasons
+    const elsewhere = other_files(place, change.path)
+    const who = authors(keys_of(removed))
+    const writer: rfcs.Writer = if place.kind == "Rfc" then (rfcs.writer_of(place.path)) else "Unknown"
+    return {
+        for _, run in removed when not elsewhere:contains(` {run.key} `) do
+            const author = who[run.key] or NOBODY
+            const is_kept = if writer == "Agent" then author is "User" | "Chosen" else author ~= "Agent"
+            continue if not is_kept
+
+            give [run.key] = SAYS[author]
+    }
+end
+
+--- The runs of words that `change` takes from a person, and why each one counts as theirs
+const function lost(place: Place, change: Change): ({ Run }, Reasons)
+    const removed = removed_runs(change)
+    if #removed == 0 then
+        return {}, {}
+    end
+
+    const reasons = if place.kind == "Comment" then lost_comments(place, change, removed) else lost_prose(place, change, removed)
+    const theirs = {
+        for _, run in removed
+        when reasons[run.key]
+        give run
+    }
+    return theirs, reasons
+end
+
+const function describe(path: string, theirs: { Run }, reasons: Reasons): string
+    const shown: { [string]: true? } = {}
+    const lines: { string } = {}
+    for _, run in theirs when not shown[run.sentence] and #lines < MAX_SHOWN do
+        shown[run.sentence] = true
+        table.insert(lines, `- line {run.line}: "{run.sentence}" ({reasons[run.key] or ""})`)
+    end
+    return `{path}: this wording may be a person's:\n{table.concat(lines, "\n")}`
+end
+
+const function how_to_permit(place: Place, path: string): string
+    const own_comment =
+        if place.kind == "Comment" then
+            "If the comment is out of date, add a separate comment next to it. "
+        else
+            ""
+    return `Leave the wording as it is, and tell the user what you would change and why. {own_comment}If the user asked for this change, run `
+        .. `\`{settings.SEAL} {settings.ROOT}/hooks/who.luwu permit {path} "<the user's request, word for word>"\` and try again. `
+        .. "Then change only what they asked for."
+end
+
+--- The people who wrote the RFC at `place`, or nil for another file and for an RFC an agent worked on
+const function rfc_authors(place: Place): string?
+    return nil if place.kind ~= "Rfc"
+
+    const writer, people = rfcs.writer_of(place.path)
+    return if writer == "People" then table.concat(people, " and ") else nil
+end
+
+const function hold_on(place: Place, path: string, people: string): string
+    return `Hold on: {path} was written by {people}, not by an agent. Don't edit it, not even to add to it. {how_to_permit(place, path)}`
+end
+
+-- allow(methods): `Change` is the hooks' shared record, as in `copies.luwu`
+--- Why an edit is refused, or nil when it leaves people's wording alone
+export function refusal(change: Change): string?
+    const place = place_of(change.path) or return nil
+    return nil if change.old == change.new or is_permitted(place.name)
+
+    if const people = rfc_authors(place) then
+        return hold_on(place, change.path, people)
+    end
+
+    const theirs, reasons = lost(place, change)
+    return nil if #theirs == 0
+    return `{describe(change.path, theirs, reasons)}\n{how_to_permit(place, change.path)}`
+end
+
+--[=[
+    Whether the new contents came from git, such as from a merge or a checkout. They did when the file is the same as in a
+    merge commit or in an older commit.
+]=]
+const function came_from_git(place: Place, change: Change): boolean
+    return true if origins.git(place.root, "rev-parse", "-q", "--verify", "MERGE_HEAD") ~= nil
+    return false if origins.git(place.root, "show", `HEAD:{place.path}`) ~= change.new
+    return true if origins.git(place.root, "rev-parse", "-q", "--verify", "HEAD^2") ~= nil
+
+    const written_at = origins.git(place.root, "log", "-1", "--format=%at", "--", place.path) or ""
+    return os.time() - (tonumber(written_at:trim()) or 0) > LONGEST_COMMAND
+end
+
+--- Notes the wording that a command took from a person, and gives what the agent has to hear about it
+export function removed_by_command(change: Change, agent: pending.Agent): string?
+    const place = place_of(change.path) or return nil
+    return nil if change.old == "" or is_permitted(place.name) or came_from_git(place, change)
+
+    const people = rfc_authors(place)
+    const theirs, reasons = lost(place, change)
+    return nil if #theirs == 0 and not people
+
+    const notes: { pending.Written } = {
+        for _, run in theirs
+        give {
+            path = change.path,
+            text = run.key,
+            style = run.sentence,
+            rule = RULE,
+        }
+    }
+    pending.add(agent, notes)
+    const said = if people then hold_on(place, change.path, people) else describe(change.path, theirs, reasons)
+    const advice = if people then "" else ` {how_to_permit(place, change.path)}`
+    return `{said}\nIf your command changed it, put it back. If it didn't, the user is editing the file: leave their change alone.{advice}`
+end
+
+--- What's still wrong with noted wording, or nil when a file has it again or the user asked for the change
+export function remaining(path: string, key: Key, sentence: string): string?
+    const place = place_of(path) or return nil
+    return nil if is_permitted(place.name)
+
+    const content = fs.file.try_read(path) or ""
+    for _, run in runs(path, content) when run.key == key do
+        return nil
+    end
+    return nil if other_files(place, path):contains(` {key} `)
+    return `{path} lost wording that may be a person's: "{sentence}". Put it back if you changed it. {how_to_permit(place, path)}`
+end
+
+--- Records who had each sentence of the files at `paths` first
+export function record_all(paths: { string })
+    const keys: { [Key]: true? } = {
+        for _, path in paths
+        for _, run in runs(path, fs.file.try_read(path) or "")
+        give [run.key] = true
+    }
+    const _ = authors({ for key in keys give key })
+end
+
+--- A sentence of a file and who wrote it
+export type Attribution = {
+    line: number,
+    sentence: string,
+    author: Author,
+}
+
+--- Who wrote each sentence of the page at `path`. One run that isn't an agent's makes the whole sentence the user's.
+export function attributions(path: string): { Attribution }
+    const found = runs(path, fs.file.try_read(path) or "")
+    const who = authors({ for _, run in found give run.key })
+    const listed: { Attribution } = {}
+    for _, run in found do
+        const author: Author = who[run.key] or NOBODY
+        const last = listed[#listed]
+        if last and last.sentence == run.sentence and last.line == run.line then
+            if last.author == "Agent" then
+                last.author = author
+            end
+        else
+            table.insert(listed, {
+                line = run.line,
+                sentence = run.sentence,
+                author = author,
+            })
+        end
+    end
+    return listed
+end

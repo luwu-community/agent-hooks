@@ -1,0 +1,141 @@
+--[=[
+    Tests for the hooks that compare Luwu's branches with their pipeline files. They run the real hooks around git commands in
+    a scratch home folder.
+]=]
+-- allow-file(ascii): git output, not prose
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const scratch_home = require("./scratch_home")
+
+const HERE = fs.path.cwd()
+const SEAL = scratch_home.SEAL
+const HOME = `/tmp/pipeline-tests-{math.random(1, 1e9)}`
+const SETUP = scratch_home.setup(HOME)
+const LUWU = `{HOME}/Repositories/luwu`
+const WORKTREES = `{HOME}/Repositories/luwu-worktrees`
+const NOTES = `{LUWU}/pipeline.ignore.d`
+
+const function shell(command: string): process.RunResult
+    return process.shell(
+        `{SETUP} GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t; {command}`
+    )
+end
+
+const function run(command: string)
+    const ran = shell(`set -e; cd {LUWU}; {command}`)
+    assert(ran.ok, `{command} failed: {ran.stderr}`)
+end
+
+--- What a hook says about `command`, and "" when it says nothing
+const function hear(hook: string, command: string): string
+    const file = `{HOME}/input.json`
+    fs.writefile(file, json.encode({
+        session_id = "pipeline",
+        tool_use_id = "call",
+        cwd = LUWU,
+        tool_input = .{ command },
+    }))
+    const ran = shell(`{SEAL} {HERE}/hooks/{hook} {file}`)
+    return if ran.ok then "" else ran.stderr
+end
+
+--- What the agent hears about running `command`. `effect` is what really runs, when that's something else.
+const function heard(command: string, effect: string?): string
+    assert(hear("bash_hook.luwu pre", command) == "", "a command was stopped before it ran")
+    run(effect or command)
+    return hear("bash_hook.luwu post", command)
+end
+
+const function finish(): string
+    return hear("stop_hook.luwu", "")
+end
+
+const function expect(text: string, ...: string)
+    for _, mention in { ... } do
+        assert(text:contains(mention), `expected {mention} in: {text}`)
+    end
+end
+
+const function expect_none(text: string, what: string)
+    assert(text == "", `{what}: {text}`)
+end
+
+const function write_file(branch: string, more: string?)
+    fs.writefile(`{NOTES}/branches/{branch}.luwon`, `return Branch \{\n    name = "{branch}",\n{more or ""}\}\n`)
+end
+
+for _, folder in { `{HOME}/.cache`, WORKTREES, `{NOTES}/branches`, `{NOTES}/history` } do
+    fs.dir.ensure(folder, true)
+end
+run("git init -qb master; echo pipeline.ignore.d >> .git/info/exclude; git commit -q --allow-empty -m base; git branch old; git checkout -qb integration")
+
+-- new branches
+const TREE = `git worktree add -q {WORKTREES}/traits -b traits master`
+expect(heard(TREE), `"traits" is a Luwu branch without a pipeline file`, `{NOTES}/branches/traits.luwon`)
+expect(finish(), `"traits" is a Luwu branch without a pipeline file`)
+expect_none(finish(), "a branch was reported again with nothing new")
+expect_none(heard("git branch --list"), "an older branch was reported")
+expect(heard(`git worktree add -q {WORKTREES}/old old`), `"old" is a Luwu branch`)
+write_file("old")
+expect_none(finish(), "a branch with a file was reported")
+
+write_file("traits")
+write_file("tags", "    on = \"traits\",\n")
+expect_none(heard(`git worktree add -q {WORKTREES}/tags -b tags traits`), "a branch with a file was reported")
+expect_none(heard(`git worktree add -q --detach {WORKTREES}/scratch-look master`), "a detached worktree was reported")
+expect_none(heard("git branch backup/traits traits"), "a backup was reported")
+expect(heard(`git worktree add -q {WORKTREES}/scratch-in -b scratch-in master`), `"scratch-in" is a Luwu branch`)
+run(`git worktree remove {WORKTREES}/scratch-in; git branch -D scratch-in`)
+expect_none(finish(), "a deleted branch was reported")
+expect_none(heard("git branch --list", "git branch other-session master"), "another session's branch was reported")
+expect(heard("n=loop; git branch $n master", "git branch loop master"), `"loop" is a Luwu branch`)
+
+--- Commits to the worktree of `branch`
+const function commit(branch: string, subject: string)
+    run(`git -C {WORKTREES}/{branch} commit -q --allow-empty -m "{subject}"`)
+end
+run("git branch -D loop")
+expect(heard(`git worktree add -q {HOME}/part -b part traits`), `"part" is a Luwu branch`)
+run(`git -C {HOME}/part commit -q --allow-empty -m "add a part"; git -C {WORKTREES}/traits merge -q --no-ff -m m part`)
+expect_none(finish(), "a branch merged into one with a file was reported")
+
+-- rebuilds
+const REBUILD = "~/seal/target/release/seal pipeline.ignore.d/integration.luwu"
+const MERGE = "git reset -q --hard master; git merge -q --no-ff -m m traits; git merge -q --no-ff -m m tags"
+--- Makes every pipeline file older than the last rebuild
+const function age_notes()
+    run(`{MERGE}; find {NOTES} -name '*.luwon' -exec touch -d '1 hour ago' \{\} +`)
+end
+age_notes()
+expect_none(heard(REBUILD, MERGE), "a rebuild with nothing new was reported")
+
+commit("traits", "add trait fields")
+run(`git -C {WORKTREES}/tags merge -q --no-ff -m m traits`)
+local said = heard(REBUILD, MERGE)
+expect(said, "Reminder:", "- traits: add trait fields", "branches.luwu record")
+assert(not said:contains("- tags"), `a commit was listed on a branch that only merged it: {said}`)
+expect_none(finish(), "a reminder was given twice")
+
+commit("tags", "add tag bodies")
+fs.writefile(`{NOTES}/history/2026-12-29-0959-tags-2.luwon`, "return HistoryEntry {}")
+expect_none(heard(REBUILD, MERGE), "work with a history entry was reported")
+
+-- a rebuild in the background ends after its command returned
+age_notes()
+commit("tags", "add tag methods")
+expect_none(heard("$S pipeline.ignore.d/integration.luwu", "true"), "an unfinished rebuild was reported")
+expect_none(finish(), "an unfinished rebuild was reported")
+run(MERGE)
+commit("tags", "add tag fields")
+said = finish()
+expect(said, "- tags: add tag methods")
+assert(not said:contains("add tag fields"), `a commit that isn't in integration was listed: {said}`)
+expect_none(finish(), "a reminder was given twice")
+
+age_notes()
+commit("tags", "add tag traits")
+expect_none(heard("rg -n rerere pipeline.ignore.d/integration.luwu", MERGE), "reading the script counted as a rebuild")
+
+fs.removetree(HOME)
+return nil

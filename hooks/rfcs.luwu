@@ -1,0 +1,82 @@
+--[=[
+    Who wrote each of Luwu's RFCs. The pipeline's file about a branch names the authors of the branch's RFCs. An RFC that no
+    file lists has an unknown author.
+]=]
+-- allow-file(ascii): paths, not prose
+const fs = require("@std/fs")
+const config = require("@checks/shared/config")
+
+const Luwon = serialization.Luwon
+
+--- Who wrote an RFC. A person and an agent can both have worked on a `Shared` one.
+export type Writer = "People" | "Shared" | "Agent" | "Unknown"
+
+type Rfc = {
+    --- the RFC's file, or its folder when a branch has several
+    path: string?,
+    written_by: { string }?,
+    drafted_by_agent: boolean?,
+}
+type Rfcs = { Rfc }
+type Args<T> = { T }
+--- A named record in a file, such as `Branch { ... }`. The first of its `args` has the fields.
+type Named<T> = { args: Args<T> }
+type NamedRfcs = { Named<Rfc> }
+type Branch = { rfcs: NamedRfcs? }
+
+const BRANCHES = `{config.LUWU}/pipeline.ignore.d/branches`
+--- Files in the folder that aren't RFCs
+const OTHER_FILES = "^rfcs/%u+%.md$"
+
+--- The checkout with the RFC at `path` and the RFC's place in it, such as `rfcs/tags.md`. nil for other files.
+export function place_of(path: string): (string?, string?)
+    const root = config.luwu_root(path) or ""
+    const place = config.inside(root, path) or ""
+    const is_rfc = place:find("^rfcs/.+%.md$") ~= nil and not place:find(OTHER_FILES)
+    if not is_rfc then
+        return nil, nil
+    end
+    return root, place
+end
+
+--- The RFCs in one of the pipeline's files
+const function listed_in(file: string): Rfcs
+    const text = fs.file.try_read(file) or return {}
+    return {} if not text:contains("rfcs = {")
+
+    const read, decoded = pcall(Luwon.decode, text)
+    return {} if not read
+
+    const branch = decoded :: Named<Branch> -- allow(cast): Luwon decodes to an untyped value
+    const listed = branch.args[1].rfcs or return {}
+    return {
+        for _, rfc in listed
+        give rfc.args[1]
+    }
+end
+
+const function covers(rfc: Rfc, place: string): boolean
+    const path = rfc.path or return false
+    return path == place or place:startswith(`{path}/`)
+end
+
+--- Who wrote the RFC at `place`, and the names of the people who did
+export function writer_of(place: string): (Writer, { string })
+    if not fs.path.exists(BRANCHES) then
+        return "Unknown", {}
+    end
+    for _, file in fs.listdir(BRANCHES) when file:endswith(".luwon") do
+        for _, rfc in listed_in(file) when covers(rfc, place) do
+            const people = rfc.written_by or {}
+            const writer: Writer =
+                if #people == 0 then
+                    if rfc.drafted_by_agent then "Agent" else "Unknown"
+                elseif rfc.drafted_by_agent then
+                    "Shared"
+                else
+                    "People"
+            return writer, people
+        end
+    end
+    return "Unknown", {}
+end

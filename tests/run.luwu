@@ -1,0 +1,5 @@
+--- Runs every test of the hooks. Each file raises on the first thing that's wrong.
+require("./origins")
+require("./pipeline")
+require("./wording")
+print("ok: hooks")

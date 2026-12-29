@@ -1,0 +1,104 @@
+# agent-hooks
+
+Claude Code hooks for Luwu's repositories. They run the [house-rules](https://github.com/luwu-community/house-rules) linter on what an
+agent writes, protect text that people wrote, and look after Luwu's branches.
+
+## Setting it up
+
+You need a seal built with Luwu, `rg`, `git`, and GNU `find`. The hooks have only run on Linux.
+
+1. Clone this repository and `house-rules` into the same folder. Run `seal setup project` in both for seal's typedefs.
+2. Copy `config.example.luwon` to `config.luwon` when `seal` on your PATH isn't built with Luwu. The paths of your projects go
+   in `house-rules`'s `config.luwon`. A check about a project you don't have does nothing.
+3. Register the hooks in `~/.claude/settings.json`. Replace `<clone>` with the path to your clone:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh pre-edit" }] },
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh pre-bash" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh edit" }] },
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh post-bash" }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh post-bash" }] }
+    ],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh stop" }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh stop" }] }]
+  }
+}
+```
+
+## What the hooks do
+
+Claude Code runs the gate through `hooks/hook.sh`, as registered in `~/.claude/settings.json`. The `Edit`, `Write`, and `Bash`
+hooks note the prose an agent writes without saying anything. When the agent finishes, the stop hook checks what's still
+in the files and sends back the flags, website pages first. An agent is held back three times at most.
+
+The hooks read website strings, markdown paragraphs, and comments. They skip `CLAUDE.md` files, `/tmp`, and `~/.claude`.
+Luwu's C++ error and lint messages get extra rules on top of the usual ones. Flags for these messages are listed first.
+
+A new `luaL_error` or `luaG_runerror` call in Luwu's C++ is refused by `Edit` and `Write`, or reported right after a script adds one. On
+a branch with `lua_pusherror`, only an `// allow(structured-error): <why>` comment above the call lets it through. Elsewhere a
+`// TODO: replace with Error.<Variant> in try-expressions` comment does too. Run
+`rg "TODO: replace with Error\."` to find them all.
+
+### Luwu branches and their pipeline files
+
+Two checks in `hooks/pipeline.luwu` look at Luwu's git branches after a command runs. They only run in a checkout that has the
+`pipeline.ignore.d` folder.
+
+- **A new branch needs a file:** when a command makes a branch or gives one a worktree in `luwu-worktrees`, and
+  `pipeline.ignore.d/branches/<branch>.luwon` doesn't exist, the agent hears about it right away. The stop hook holds the agent back
+  until the file exists, the branch is deleted, or its commits are merged into a branch that has a file. Detached worktrees
+  need no file. Neither do branches named `scratch...`, `backup/...`, or `resolved/...` outside `luwu-worktrees`.
+- **A rebuild should leave notes:** when an agent rebuilds `integration`, it gets one reminder with the branches whose new
+  commits came in without a history entry or a change to the branch's file. Nothing is held back.
+
+### People's wording
+
+Git can't say whether a person or an agent wrote a sentence, because agents commit as the user. Claude Code's transcripts
+can. They hold every edit an agent made and every message the user typed. `hooks/wording.luwu` finds who had a sentence
+first, and the hooks protect people's sentences in three places.
+
+**The Luwu website.**
+
+- An `Edit` or `Write` that changes or removes a sentence is refused unless a transcript shows that an agent wrote the sentence
+  first. Text the user typed in a message or chose in copyreview is always the user's.
+- An agent hears about a command that did the same right after it ran, and the stop hook holds the agent back until the wording
+  is on a page again.
+- Changes to punctuation, inline code, and phrases under four words pass. Moved text passes once the new page has it.
+
+**Luwu's RFCs.** The pipeline's branch files say who wrote each one:
+
+- An RFC written by people can't be edited at all, not even to add text.
+- One that a person and an agent worked on, or that no branch file lists, follows the website's rule.
+- In one that only an agent drafted, just what the user typed or chose is protected.
+
+**Comments in code.** An agent can delete a comment together with its code. When the code stays, these comments can't be
+reworded:
+
+- Comments that git credits to someone other than the user, such as an upstream author or a contributor.
+- Comments that start with a contributor's name, as in `sam: this stays slow on purpose`.
+- Comments in the first person or about upstream, unless a transcript shows an agent writing them first or they start with
+  `Luwu`.
+- Comments the user typed in a message.
+
+When the user asks for a change, the agent quotes the message. The hook looks for those words in the messages the user typed in
+the last day, and the file can then be changed for 12 hours:
+
+```text
+seal hooks/who.luwu <file>                       lists every sentence with its writer
+seal hooks/who.luwu count <file>...              only counts them
+seal hooks/who.luwu permit <file> "<request>"    allows the changes the user asked for
+```
+
+Transcripts are deleted after about 30 days. Once a day the stop hook starts a scan in the background that saves the
+writer of each new sentence on the website and in the RFCs in `~/.local/share/agent-hooks/wording.tsv`. Keep that file: it can't be made again.
+
+## License
+
+MIT, in `LICENSE.txt`.

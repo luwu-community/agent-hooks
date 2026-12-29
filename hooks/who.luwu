@@ -1,0 +1,101 @@
+--[=[
+    Says who wrote the text on a page of the Luwu website, in an RFC, or in the comments of a code file.
+
+        seal hooks/who.luwu <file>...                     lists every sentence with its writer
+        seal hooks/who.luwu count <file>...               only counts them
+        seal hooks/who.luwu permit <file> "<request>"     allows changes the user asked for in a message, quoted word for word
+        seal hooks/who.luwu record                        records who wrote each sentence of the website and the RFCs
+        seal hooks/who.luwu daily                         does the same if it's a day since the last time
+
+    Claude Code deletes old transcripts, and `record` saves what they say.
+]=]
+const env = require("@std/env")
+const fs = require("@std/fs")
+const output = require("@std/io/output")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const settings = require("./settings")
+const wording = require("./wording")
+
+const DAY = 24 * 60 * 60
+const LABELS: { [wording.Author]: string } = {
+    Agent = "agent     ",
+    User = "user      ",
+    Chosen = "user chose",
+    Earlier = "earlier   ",
+    Unrecorded = "unrecorded",
+}
+
+-- allow(similar-code): `stop` is in `dup.luwu`, a script that runs when a module requires it
+const function fail(message: string): never
+    output.ewriteln(message)
+    return process.exit(1)
+end
+
+--- `path` from the root folder, as the hooks see it
+const function absolute(path: string): string
+    return if path:startswith("/") then path else `{fs.path.cwd()}/{path}`
+end
+
+const function list(path: string)
+    for _, each in wording.attributions(path) do
+        print(`{LABELS[each.author]}  {each.line}: {each.sentence}`)
+    end
+end
+
+const function count(path: string)
+    const counts: { [wording.Author]: number? } = {}
+    for _, each in wording.attributions(path) do
+        counts[each.author] = (counts[each.author] or 0) + 1
+    end
+    const parts = {
+        for author, number in counts
+        give `{LABELS[author]:trim()} {number}`
+    }
+    table.sort(parts)
+    print(`{path}: {table.concat(parts, ", ")}`)
+end
+
+--- Every file whose sentences are recorded
+const function recorded_files(): { string }
+    const files: { string } = {} -- allow(comprehension): a missing folder is skipped
+    for _, folder in { `{config.WEBSITE}/src`, `{config.LUWU}/rfcs` } when fs.path.exists(folder) do
+        for _, path in fs.listdir(folder, true) when path:endswith(".luwu") or path:endswith(".md") do
+            table.insert(files, path)
+        end
+    end
+    return files
+end
+
+--- Whether the last recording is over a day old. The next one counts from now.
+const function is_due(): boolean
+    const stamp = `{settings.RECORDS}/recorded`
+    const last = tonumber((fs.file.try_read(stamp))) or 0
+    return false if os.time() - last < DAY
+
+    fs.dir.ensure(settings.RECORDS, true)
+    fs.writefile(stamp, tostring(os.time()))
+    return true
+end
+
+const command = env.args[1] or fail("usage: seal hooks/who.luwu [count|permit] <file>...\n       seal hooks/who.luwu record|daily")
+if command == "permit" then
+    const path = env.args[2] or fail("permit needs a file and the user's request")
+    if const problem = wording.permit(absolute(path), env.args[3] or "") then
+        fail(problem)
+    end
+    print("Allowed for 12 hours. Change only what the user asked for.")
+elseif command is "record" | "daily" then
+    if command == "record" or is_due() then
+        wording.record_all(recorded_files())
+    end
+else
+    const counts_only = command == "count"
+    for index, path in env.args when index > 1 or not counts_only do
+        if counts_only then
+            count(absolute(path))
+        else
+            list(absolute(path))
+        end
+    end
+end

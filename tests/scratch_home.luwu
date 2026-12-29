@@ -1,0 +1,19 @@
+--- Scratch home folders for the tests that run the real hooks
+-- allow-file(ascii): paths, not prose
+const fs = require("@std/fs")
+const config = require("@checks/shared/config")
+const settings = require("@hooks/settings")
+
+--- The seal that the hooks run with
+export SEAL: string = settings.SEAL
+
+--- The linter's folder
+export LINTER: string = config.ROOT
+
+--- What a shell runs before a hook to keep it inside the home folder at `home`. Every repository is in its `Repositories` folder.
+export function setup(home: string): string
+    const file = `{home}/config.luwon`
+    fs.dir.ensure(home, true)
+    fs.writefile(file, `return \{ repositories = "{home}/Repositories", seal = "{SEAL}" \}\n`)
+    return `unset CLAUDE_CONFIG_DIR XDG_CACHE_HOME XDG_DATA_HOME; export HOME={home} AGENT_HOOKS_CONFIG={file} HOUSE_RULES_CONFIG={file} GIT_CONFIG_GLOBAL=/dev/null`
+end

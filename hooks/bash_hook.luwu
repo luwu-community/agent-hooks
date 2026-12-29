@@ -1,0 +1,371 @@
+--[=[
+    A command doesn't say what it wrote. `pre` therefore remembers the prose in files that already have uncommitted
+    changes. `post` then notes the paragraphs that weren't there before. A file with no uncommitted changes is compared
+    with its last commit. `hook.sh pre-bash` and
+    `hook.sh post-bash` run this with the hook's JSON saved to a file.
+]=]
+const env = require("@std/env")
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const extract = require("@checks/prose/extract")
+const pending = require("./pending")
+const native = require("@checks/prose/native")
+const cpp_lint = require("@checks/cpp/cpp_lint")
+const copies = require("@checks/copies/copies")
+const copy_lint = require("@checks/copies/copy_lint")
+const cpp_growth = require("@checks/cpp/cpp_growth")
+const origins = require("@checks/copies/origins")
+const pipeline = require("./pipeline")
+const oversized = require("@checks/copies/oversized")
+const projects = require("@checks/copies/projects")
+const wording = require("./wording")
+const writes = require("./writes")
+const output = require("@std/io/output")
+
+const Json = serialization.Json
+
+--- Commands that bring in text other people wrote. That text isn't noted.
+const BRINGS_TEXT_IN: { string } = {
+    "git checkout", "git switch", "git merge", "git pull", "git rebase", "git reset", "git stash", "git clone",
+    "git worktree", "git cherry%-pick", "git revert", "git %-C %S+ %a+", "integration%.luwu", "update_luwu",
+}
+const PATTERNS: { string } = {
+    "*.luau", "*.luwu", "*.lua", "*.c", "*.cpp", "*.h", "*.hpp", "*.rs", "*.js", "*.ts", "*.py", "*.sh", "*.md",
+}
+--[=[
+    Folders whose files nobody wrote by hand: build output (`dist` and `out` for JavaScript) and vendored code. A worktree in
+    `.claude` is searched separately.
+]=]
+const PRUNED: { string } = { ".claude", "build*", "target", "dist", "out", "node_modules", ".vscode-test", ".seal", "extern", "logs" }
+
+type Input = {
+    cwd: string?,
+    session_id: string?,
+    agent_id: string?,
+    tool_use_id: string?,
+    tool_input: { command: string? }?,
+}
+
+--- Some of a file's paragraphs or lines
+type Lines = { string }
+
+const WORKTREES = config.LUWU_WORKTREES
+--- What ends a folder's name in a command
+const NAME = "/([^/%s\"'`;|&()<>]+)"
+
+--- What finds the name after the folder at `path` in a command, which can spell the folders above it in several ways
+const function names_in(path: string): string
+    return `%f[^/%s"'=]{config.escaped(fs.path.child(path) or path)}{NAME}`
+end
+
+--[=[
+    The trees a command might write in: the one it runs in and each one it names. A command that names the worktrees
+    folder and no worktree in it may write to any worktree.
+]=]
+const function roots(cwd: string, command: string): { string }
+    const found: { [string]: true? } = {}
+    const text = `{cwd}\n{command}`
+    for name in text:gmatch(names_in(config.REPOSITORIES)) do
+        found[`{config.REPOSITORIES}/{name}`] = true
+    end
+    for _, project in { config.LUWU, config.LUWU_LSP, config.WEBSITE } when text:contains(project) do
+        found[project] = true
+    end
+    local named_worktree = false
+    for name in text:gmatch(names_in(WORKTREES)) do
+        found[`{WORKTREES}/{name}`] = true
+        named_worktree = true
+    end
+    for name in text:gmatch("%.local/share/(luwu%-[%w_%-]+)") do
+        found[`{config.HOME}/.local/share/{name}`] = true
+    end
+    for repository, name in text:gmatch(`{names_in(config.REPOSITORIES)}/%.claude/worktrees{NAME}`) do
+        found[`{config.REPOSITORIES}/{repository}/.claude/worktrees/{name}`] = true
+    end
+    found[WORKTREES] = nil
+
+    const any_worktree = not named_worktree and command:contains(fs.path.child(WORKTREES) or WORKTREES) and command:contains("writefile")
+    if any_worktree then
+        for _, path in fs.dir.from(WORKTREES):list() do
+            found[path] = true
+        end
+    end
+    return {
+        for root in found when fs.path.exists(root)
+        give root
+    }
+end
+
+const function output_of(program: string, args: { string }): string
+    const result = process.run(.{ program, args })
+    return if result.ok then result:unwrap() else ""
+end
+
+const function is_repository(root: string): boolean
+    return fs.path.exists(`{root}/.git`)
+end
+
+--- The files under `root` that can hold prose and match `test`, a `find` expression
+const function find(root: string, test: { string }): { string }
+    const args = { root, "(", "-name", ".git" }
+    for _, name in PRUNED do
+        table.insert(args, "-o")
+        table.insert(args, "-name")
+        table.insert(args, name)
+    end
+    table.insert(args, ")")
+    table.insert(args, "-prune")
+    table.insert(args, "-o")
+    table.insert(args, "-type")
+    table.insert(args, "f")
+    table.insert(args, "(")
+    for index, pattern in PATTERNS do
+        if index > 1 then
+            table.insert(args, "-o")
+        end
+        table.insert(args, "-name")
+        table.insert(args, pattern)
+    end
+    table.insert(args, ")")
+    for _, word in test do
+        table.insert(args, word)
+    end
+    table.insert(args, "-print0")
+    return {
+        for path in output_of("find", args):gmatch("[^%z]+")
+        give path
+    }
+end
+
+--- The files whose content before the command `git` can't give: changed or untracked ones, ignored notes included
+const function uncommitted(root: string): { string }
+    return find(root, {}) if not is_repository(root)
+
+    const args = { "-C", root, "ls-files", "-z", "--others", "--modified", "--" }
+    for _, pattern in PATTERNS do
+        table.insert(args, pattern)
+    end
+    for _, name in PRUNED do
+        table.insert(args, `:(exclude,glob)**/{name}/**`)
+        table.insert(args, `:(exclude,glob){name}/**`)
+    end
+    return {
+        for name in output_of("git", args):gmatch("[^%z]+")
+        give `{root}/{name}`
+    }
+end
+
+const function texts(path: string, content: string): { string }
+    return {
+        for _, paragraph in extract.paragraphs(path, content)
+        give paragraph.text
+    }
+end
+
+--- Notes the C++ rules that `change` breaks. Gives what the agent has to hear right away, like the checks below.
+const function check_rules(change: copies.Change, agent: pending.Agent): string?
+    return nil if not cpp_lint.is_checked(change.path)
+
+    const found = cpp_lint.added(change.path, change.old, change.new)
+    pending.add(agent, cpp_lint.notes(change.path, cpp_lint.answered(found, "Tell")))
+    return cpp_lint.advice(change.path, cpp_lint.answered(found, "Refuse"))
+end
+
+--- Notes what `change` adds that `cpp_growth.luwu` has a rule about. The stop hook reports it.
+const function check_growth(change: copies.Change, agent: pending.Agent): string?
+    if cpp_growth.is_checked(change.path) then
+        pending.add(agent, cpp_growth.notes(change))
+    end
+    return nil
+end
+
+--- Notes what `change` adds to functions and types that are too big
+const function check_size(change: copies.Change, agent: pending.Agent): string?
+    const found = oversized.added(change.path, change.old, change.new)
+    pending.add(agent, oversized.notes(found))
+    return oversized.advice(found)
+end
+
+--- Notes the code in `change` that the project already had
+const function check_copies(change: copies.Change, agent: pending.Agent): string?
+    const found = copy_lint.added(change.path, change.old, change.new)
+    pending.add(agent, { for _, each in found give each:note() })
+    return copy_lint.advice(found)
+end
+
+--- What the agent has to hear about `change` right away. A check that fails leaves the others in place.
+const function checked(change: copies.Change, agent: pending.Agent): { string }
+    return {
+        for _, check in { check_rules, check_growth, check_size, check_copies, wording.removed_by_command } do
+            const ran, said = pcall(check, change, agent)
+            continue if not ran or type(said) ~= "string"
+
+            give said
+    }
+end
+
+--- Whether one of the checks above looks at the file at `path`
+const function is_checked_code(path: string): boolean
+    return cpp_lint.is_checked(path) or projects.is_compared(path) or wording.is_watched(path)
+end
+
+--- What `pre` saw, for `post` to compare with
+class Before implements Json
+    roots: { string }
+    --- the paragraphs of each file that already had uncommitted changes
+    known: { [string]: Lines? } = {}
+    --- the untracked `luaL_error` lines of each C++ file that already had uncommitted changes
+    raises: { [string]: Lines? } = {}
+    --- the content of each C++, Luwu, and Luau file that already had uncommitted changes
+    code: { [string]: string? } = {}
+
+    --- Records what the files under `root` hold before the command runs
+    function remember(self, root: string)
+        for _, path in uncommitted(root) do
+            const content = fs.file.try_read(path) or ""
+            self.known[path] = texts(path, content)
+            if native.is_luwu_source(path) then
+                self.raises[path] = native.untracked_raises(content, native.structured_errors(root))
+            end
+            if is_checked_code(path) then
+                self.code[path] = content
+            end
+        end
+    end
+
+    --- Advice about `luaL_error` calls the command added to the file at `path`
+    -- allow(similar-code): the guard hook reads the old lines from the edit instead of the state before a command
+    function new_raises(self, root: string, path: string): string?
+        return nil if not native.is_luwu_source(path)
+
+        const content = fs.file.try_read(path) or return nil
+        const structured = native.structured_errors(root)
+        local old = self.raises[path]
+        if old == nil and is_repository(root) then
+            old = native.untracked_raises(origins.last_committed(root, path) or "", structured)
+        end
+        return native.new_raises(path, old or {}, content, structured)
+    end
+
+    --- What the command did to the code file at `path`, or nil when the file is gone
+    function change(self, root: string, path: string): copies.Change?
+        const new = fs.file.try_read(path) or return nil
+        const committed = if is_repository(root) then origins.last_committed(root, path) else nil
+        const old: string = self.code[path] or committed or ""
+        return .{ path, old, new }
+    end
+
+    --- The paragraphs in the file at `path` now that weren't there before the command
+    function new_in(self, root: string, path: string): { pending.Written }
+        const content = fs.file.try_read(path) or return {}
+        const seen: { [string]: true? } = {}
+        if const known = self.known[path] then
+            for _, text in known do
+                seen[text] = true
+            end
+        end
+        -- A file that didn't parse before the command had no lint findings then. Its last commit still shows which
+        -- findings are old.
+        if is_repository(root) then
+            for _, text in texts(path, origins.last_committed(root, path) or "") do
+                seen[text] = true
+            end
+        end
+        return {
+            for _, paragraph in extract.paragraphs(path, content)
+            when not seen[paragraph.text]
+            give {
+                path = path,
+                text = paragraph.text,
+                error = paragraph.error,
+                style = paragraph.style,
+            }
+        }
+    end
+
+    --- Notes what the command wrote under `root`. What the agent has to hear right away goes in `advice`.
+    function note_changes(self, root: string, call: string, agent: pending.Agent, advice: { string })
+        for _, path in find(root, { "-newer", call }) do
+            pending.add(agent, self:new_in(root, path))
+            if const raised = self:new_raises(root, path) then
+                table.insert(advice, raised)
+            end
+
+            continue if not is_checked_code(path)
+
+            const change = self:change(root, path) or continue
+            const said = checked(change, agent)
+            table.move(said, 1, #said, #advice + 1, advice) -- appends what the checks say
+        end
+    end
+end
+
+--- Compares Luwu's branches with their files in the pipeline. Gives the advice to show the agent right away.
+const function check_branches(mode: string, input: Input, command: string): { string }
+    const call = input.tool_use_id or "unknown"
+    if mode == "pre" then
+        pipeline.before(input, command, call)
+        return {}
+    end
+
+    const advice = pipeline.new_branches(input, command, call)
+    if const reminder = pipeline.reminder(input) then
+        table.insert(advice, reminder)
+    end
+    return advice
+end
+
+--- Checks the files that `command` wrote. Gives the advice to show the agent right away.
+const function check_files(mode: string, input: Input, command: string): { string }?
+    return nil if not writes.can_write(command)
+
+    fs.dir.ensure(pending.STATE, true)
+    const call = `{pending.STATE}/call-{input.tool_use_id or "unknown"}`
+    if mode == "pre" then
+        const before = Before { roots = roots(input.cwd or "", command) }
+        for _, root in before.roots do
+            before:remember(root)
+        end
+        fs.writefile(call, Json.encode(before))
+        return nil
+    end
+
+    const saved = fs.file.try_read(call) or return nil
+    const before = Before:Json:decode(saved)
+    local brings_text_in = false
+    for _, pattern in BRINGS_TEXT_IN when command:find(pattern) do
+        brings_text_in = true
+    end
+    const advice: { string } = {}
+    if not brings_text_in then
+        for _, root in before.roots do
+            before:note_changes(root, call, input, advice)
+        end
+    end
+    fs.removefile(call)
+    return advice
+end
+
+const function run(mode: string, input: Input): { string }
+    const command = (if input.tool_input then input.tool_input.command else nil)
+        or return {}
+    return {
+        for _, check in { check_branches, check_files } do
+            -- a check that fails leaves the other one in place
+            const ran, advice = pcall(check, mode, input, command)
+            continue if not ran or type(advice) ~= "table" or #advice == 0
+
+            give table.concat(advice, "\n")
+    }
+end
+
+-- a broken hook never gets in the agent's way
+const ok, advice = pcall(function()
+    return run(env.args[1], json.decode(fs.readfile(env.args[2])) :: Input)
+end)
+if ok and typeof(advice) == "table" and #advice > 0 then
+    output.ewriteln(table.concat(advice, "\n"))
+    process.exit(2)
+end

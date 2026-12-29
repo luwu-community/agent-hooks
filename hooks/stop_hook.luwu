@@ -1,0 +1,199 @@
+--[=[
+    A Claude Code `Stop` and `SubagentStop` hook. It checks the noted prose and exits 2 with any problems. That exit code
+    makes the agent reword before finishing. Text rewritten or removed since it was noted is ignored.
+]=]
+const env = require("@std/env")
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const output = require("@std/io/output")
+const extract = require("@checks/prose/extract")
+const pending = require("./pending")
+const code_lint = require("@checks/code/code_lint")
+const prose = require("@checks/prose/prose")
+const native = require("@checks/prose/native")
+const cpp_lint = require("@checks/cpp/cpp_lint")
+const copy_lint = require("@checks/copies/copy_lint")
+const cpp_growth = require("@checks/cpp/cpp_growth")
+const oversized = require("@checks/copies/oversized")
+const pipeline = require("./pipeline")
+const wording = require("./wording")
+
+--- The most problems reported at once
+const MAX_PROBLEMS = 10
+--- How many times in a row one agent is held back from finishing
+const MAX_ROUNDS = 3
+
+type Input = {
+    session_id: string?,
+    agent_id: string?,
+    stop_hook_active: boolean?,
+}
+
+--- The paragraphs a file holds
+type TextSet = { [string]: true? }
+
+type Found = {
+    priority: number,
+    problem: string,
+}
+
+--- The paragraphs the file at `path` holds now
+const function paragraphs_in(path: string): TextSet
+    const content = fs.file.try_read(path) or ""
+    return {
+        for _, paragraph in extract.paragraphs(path, content)
+        give [paragraph.text] = true
+    }
+end
+
+--- What's wrong with one noted paragraph
+const function problems_with(entry: pending.Written): { Found }
+    const name = entry.path:match("([^/]+)$") or entry.path
+    const priority = if entry.error then extract.ERRORS else extract.priority(entry.path)
+    if entry.style then
+        const problem = `{name}: {entry.text} {entry.style}`
+        return { .{ priority, problem } }
+    end
+
+    const kind: prose.Kind = if entry.error then "Error" else "Note"
+    const problems = prose.problems(name, entry.text, kind)
+    return {
+        for _, problem in problems
+        give .{ priority, problem }
+    }
+end
+
+--- What's wrong with a noted line of C++ that still breaks the rule `name`
+const function broken_rule(entry: pending.Written, name: string): { Found }
+    const content = fs.file.try_read(entry.path) or return {}
+    const checked, broken = pcall(cpp_lint.still_breaks, entry.path, content, name, entry.text)
+    return {} if not checked or broken ~= true
+
+    const priority = if cpp_lint.is_layout(name) then extract.NATIVE_COMMENTS else extract.ERRORS
+    const file = entry.path:match("([^/]+)$") or entry.path
+    const problem = `{file}: {entry.style or name}`
+    return { .{ priority, problem } }
+end
+
+--- What's wrong with a noted function or type that still repeats existing code
+const function repeated_code(entry: pending.Written): { Found }
+    const content = fs.file.try_read(entry.path) or return {}
+    const checked, repeats = pcall(copy_lint.still_repeats, entry.path, content, entry.text)
+    return {} if not checked or repeats ~= true
+
+    const file = entry.path:match("([^/]+)$") or entry.path
+    const problem = `{file}: {entry.style or entry.text}`
+    return { .{ priority = extract.ERRORS, problem } }
+end
+
+--- `problem` with the priority of an error message, or nothing when it's nil
+const function as_found(problem: string?): { Found }
+    return if problem then { .{ priority = extract.ERRORS, problem } } else {}
+end
+
+type Entries = { pending.Written }
+
+--- What `cpp_growth.luwu` still finds in the file at `path`, or nothing when it fails
+const function remaining_in(path: string, entries: Entries): { string }
+    const checked, problems = pcall(cpp_growth.remaining, path, entries)
+    return if checked and type(problems) == "table" then problems else {}
+end
+
+--- What's still wrong with the repeated messages and crowded structs in `written`
+const function still_growing(written: { pending.Written }): { Found }
+    const by_path: { [string]: Entries? } = {}
+    for _, entry in written when entry.rule is "repeated-message" | "crowded-struct" do
+        const entries = by_path[entry.path] or {}
+        table.insert(entries, entry)
+        by_path[entry.path] = entries
+    end
+    return {
+        for path, entries in by_path
+        when entries
+        for _, problem in remaining_in(path, entries)
+        give .{ priority = extract.ERRORS, problem }
+    }
+end
+
+--- What's still wrong with the noted paragraphs, the ones the user cares most about first
+const function still_wrong(written: { pending.Written }): { Found }
+    const found = still_growing(written)
+    const now: { [string]: TextSet? } = {}
+    const seen: { [string]: true? } = {}
+    for _, entry in written do
+        if const name = entry.rule then
+            continue if name is "repeated-message" | "crowded-struct"
+
+            const line = `{entry.path}\n{name}\n{entry.text}`
+            const is_copy = name is "copied-code" | "similar-code"
+            const broken = match name
+                when seen[line] then {}
+                when is_copy then repeated_code(entry)
+                case is "oversized" then as_found(oversized.remaining(entry.path, entry.text))
+                when name == wording.RULE then as_found(wording.remaining(entry.path, entry.text, entry.style or entry.text))
+                when name == pipeline.RULE then as_found(pipeline.remaining(entry.path, entry.text))
+                else broken_rule(entry, name)
+            seen[line] = true
+            table.move(broken, 1, #broken, #found + 1, found) -- appends the broken rule
+            continue
+        end
+
+        const present = now[entry.path] or paragraphs_in(entry.path)
+        now[entry.path] = present
+
+        const key = `{entry.path}\n{entry.text}`
+        continue if not present[entry.text] or seen[key]
+
+        seen[key] = true
+        const wrong = problems_with(entry)
+        table.move(wrong, 1, #wrong, #found + 1, found) -- appends this entry's problems
+    end
+    table.sort(found, function(a: Found, b: Found)
+        return a.priority < b.priority
+    end)
+    return found
+end
+
+const function report(input: Input): { Found }
+    const rounds = `{pending.path_for(input)}.rounds`
+    const earlier = if input.stop_hook_active then tonumber(fs.file.try_read(rounds) or "") or 0 else 0
+    const found = still_wrong(pending.load(input))
+    pending.clear(input)
+    return {} if #found == 0 or earlier >= MAX_ROUNDS
+
+    fs.writefile(rounds, tostring(earlier + 1))
+    return found
+end
+
+-- the reminder is given once and nothing checks whether the agent followed it
+const _, reminder = pcall(function()
+    return pipeline.reminder(json.decode(fs.readfile(env.args[1])) :: Input)
+end)
+const has_reminder = type(reminder) == "string"
+if has_reminder then
+    output.ewriteln(tostring(reminder))
+end
+
+const ok, found = pcall(function()
+    return report(json.decode(fs.readfile(env.args[1])) :: Input)
+end)
+if ok and typeof(found) == "table" then
+    if #found > 0 then
+        output.ewriteln(`prose gate: before you finish, reword or fix these. {prose.REMINDER}`)
+        output.ewriteln(
+            `If the user dictated an error message word for word, put \`// {native.DICTATED}\` above it. Use that for nothing else.`
+        )
+        output.ewriteln(`For a code rule: {code_lint.HOW_TO_ALLOW}`)
+        output.ewriteln(`For a C++ rule: {cpp_lint.HOW_TO_ALLOW}`)
+        output.ewriteln(`For copied or similar code: {copy_lint.HOW_TO_ALLOW}`)
+        output.ewriteln(`For code that's too big: {oversized.HOW_TO_ALLOW}`)
+        for index, entry in found when index <= MAX_PROBLEMS do
+            output.ewriteln(entry.problem)
+        end
+        process.exit(2)
+    end
+end
+if has_reminder then
+    process.exit(2)
+end

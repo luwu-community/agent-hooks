@@ -1,0 +1,12 @@
+-- Copy this file to `config.luwon` and keep only the lines you change. Each value here is the default.
+-- The paths of your projects go in the linter's `config.luwon`.
+return {
+    -- a seal built with Luwu; a plain name is looked up on PATH
+    seal = "seal",
+
+    -- Claude Code's transcripts, which say who wrote each sentence
+    transcripts = "~/.claude/projects",
+
+    -- the saved record of who wrote each sentence, which can't be made again
+    records = "~/.local/share/agent-hooks",
+}

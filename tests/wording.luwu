@@ -1,0 +1,306 @@
+--[=[
+    Tests for the hooks that keep agents from changing people's wording on the website, in RFCs, and in code comments. They
+    run the real hooks on files and a transcript in a scratch home folder.
+]=]
+-- allow-file(ascii): test pages, not prose
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const scratch_home = require("./scratch_home")
+
+const HERE = fs.path.cwd()
+const SEAL = scratch_home.SEAL
+--- The hooks skip `/tmp`
+const HOME = `{config.CACHE}/wording-tests-{math.random(1, 1e9)}`
+const SETUP = scratch_home.setup(HOME)
+const SITE = `{HOME}/Repositories/luwu-website/src`
+const PAGE = `{SITE}/guide/tables.luwu`
+const REVIEW = `{HOME}/Repositories/copyreview/reviews/one`
+
+--- What a program in `src` says about `args`, and whether it succeeded
+const function run(args: string): (boolean, string)
+    const ran = process.shell(`{SETUP}; {SEAL} {HERE}/hooks/{args}`)
+    return ran.ok, if ran.ok then ran.stdout else ran.stderr
+end
+
+const function hear(hook: string, input: json.JsonData): string
+    const file = `{HOME}/input.json`
+    fs.writefile(file, json.encode(input))
+    const ok, said = run(`{hook} {file}`)
+    return if ok then "" else said
+end
+
+const function expect(text: string, ...: string)
+    for _, mention in { ... } do
+        assert(text:contains(mention), `expected {mention} in: {text}`)
+    end
+end
+
+const function expect_none(text: string, what: string)
+    assert(text == "", `{what}: {text}`)
+end
+
+const AGENT = "Tables store values under keys of any type."
+const OLDER = "I spent an evening finding the right words here."
+const TYPED = "Think of a table as a drawer with labels."
+const VOTED = "A table grows when you add a value to it."
+const BY_HAND = "Nobody but me ever typed this sentence anywhere."
+
+--- A page that has `lines`
+const function page(lines: { string }): string
+    const paragraphs = {
+        for _, line in lines
+        give `    Paragraph(\{ \`{line}\` \}),\n`
+    }
+    return `return Page(\{\n{table.concat(paragraphs)}\})\n`
+end
+
+--- A transcript entry. Each one is a minute later than the one before it.
+const minute = { count = 0 }
+const function entry(from: string, content: string | json.JsonData, is_human: boolean?): string
+    minute.count += 1
+    const seconds = os.time() - 7200 + minute.count * 60
+    return json.raw({
+        type = from,
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%S.000Z", seconds),
+        origin = if is_human then { kind = "human" } else nil,
+        message = .{ content },
+    })
+end
+
+for _, folder in { `{HOME}/.cache`, `{SITE}/guide`, `{HOME}/.claude/projects/site`, REVIEW } do
+    fs.dir.ensure(folder, true)
+end
+const TRANSCRIPT = `{HOME}/.claude/projects/site/one.jsonl`
+--- What a tool gave an agent
+const function result(text: string): json.JsonData
+    const part = {
+        type = "tool_result",
+        content = text,
+    }
+    return { part }
+end
+
+--- An edit an agent made
+const function edited(text: string): json.JsonData
+    const part = {
+        type = "tool_use",
+        input = { new_string = text },
+    }
+    return { part }
+end
+
+const ENTRIES = {
+    entry("user", result(page({ OLDER })), true),
+    entry("user", `Please write this: {TYPED} And make the rest of tables.luwu shorter.`, true),
+    entry("assistant", edited(page({ AGENT, OLDER, TYPED, VOTED }))),
+    entry("user", result(page({ AGENT, OLDER, TYPED, VOTED })), true),
+}
+fs.writefile(TRANSCRIPT, `{table.concat(ENTRIES, "\n")}\n`)
+fs.writefile(`{REVIEW}/review.luwon`, `return \{ items = \{ \{ id = "1", before = "Paragraph(old)", after = "Paragraph({VOTED})" \} \} \}\n`)
+fs.writefile(`{REVIEW}/decisions.luwon`, `return \{ ["1"] = \{ verdict = "Accept", note = "" \} \}\n`)
+const ALL = { AGENT, OLDER, TYPED, VOTED, BY_HAND }
+fs.writefile(PAGE, page(ALL))
+
+const _, listed = run(`who.luwu {PAGE}`)
+expect(
+    listed,
+    `agent       2: {AGENT}`,
+    `earlier     3: {OLDER}`,
+    `user        4: {TYPED}`,
+    `user chose  5: {VOTED}`,
+    `unrecorded  6: {BY_HAND}`
+)
+
+--- What the guard hook says about replacing `old` with `new` on the page
+const function edit(old: string, new: string): string
+    return hear("guard_hook.luwu", {
+        tool_input = {
+            file_path = PAGE,
+            old_string = old,
+            new_string = new,
+        },
+    })
+end
+expect_none(edit(AGENT, "Tables hold values."), "an agent's sentence couldn't be reworded")
+expect(edit(OLDER, "The words are right."), `"{OLDER}"`, "before any recorded agent edit", "who.luwu permit")
+expect(edit(TYPED, "A table is a drawer."), "the user typed it in a message")
+expect(edit(VOTED, "Tables grow."), "chose it in copyreview")
+expect(edit(BY_HAND, ""), "no transcript has it")
+expect(edit("evening finding", "evening looking for"), `"{OLDER}"`)
+expect_none(edit(BY_HAND, `{BY_HAND} One more sentence follows it.`), "adding text was refused")
+expect_none(edit("here.", "here!"), "punctuation counted as wording")
+
+-- a worktree of the website
+const TREE = `{HOME}/Repositories/luwu-website/.claude/worktrees/prose/src`
+fs.dir.ensure(TREE, true)
+fs.writefile(`{TREE}/tables.luwu`, page(ALL))
+const in_worktree = hear("guard_hook.luwu", {
+    tool_input = {
+        file_path = `{TREE}/tables.luwu`,
+        old_string = OLDER,
+        new_string = "",
+    },
+})
+expect(in_worktree, `"{OLDER}"`)
+
+-- wording that moves goes to the new page first
+const OTHER = `{SITE}/guide/moved.luwu`
+fs.writefile(OTHER, page({ BY_HAND }))
+expect_none(edit(BY_HAND, ""), "moved wording was refused")
+fs.removefile(OTHER)
+
+-- a command
+const SESSION = "wording"
+--- What the agent hears after a command that leaves `content` on the page
+const function written_by_command(content: string): string
+    const call = {
+        session_id = SESSION,
+        tool_use_id = "call",
+        cwd = `{HOME}/Repositories/luwu-website`,
+        tool_input = { command = "sed -i s/a/b/ src/guide/tables.luwu" },
+    }
+    assert(hear("bash_hook.luwu pre", call) == "", "a command was stopped before it ran")
+    process.shell("sleep 0.05")
+    fs.writefile(PAGE, content)
+    return hear("bash_hook.luwu post", call)
+end
+process.shell(`cd {HOME}/Repositories/luwu-website; export GIT_CONFIG_GLOBAL=/dev/null; git init -q; git add -A; git -c user.name=t -c user.email=t@t commit -qm x`)
+const WITHOUT = page({ AGENT, TYPED, VOTED, BY_HAND })
+expect(written_by_command(WITHOUT), `"{OLDER}"`, "If your command changed it, put it back")
+expect(hear("stop_hook.luwu", { session_id = SESSION }), `"{OLDER}"`)
+fs.writefile(PAGE, page(ALL))
+expect(written_by_command(WITHOUT), `"{OLDER}"`)
+fs.writefile(PAGE, page(ALL))
+expect_none(hear("stop_hook.luwu", { session_id = SESSION }), "restored wording was reported")
+
+-- a command in a worktree
+process.shell(`cd {TREE}; export GIT_CONFIG_GLOBAL=/dev/null; git init -q ..; git add -A; git -c user.name=t -c user.email=t@t commit -qm x`)
+const in_tree = {
+    session_id = SESSION,
+    tool_use_id = "tree",
+    cwd = TREE,
+    tool_input = { command = "sed -i s/a/b/ tables.luwu" },
+}
+expect_none(hear("bash_hook.luwu pre", in_tree), "a command was stopped before it ran")
+process.shell("sleep 0.05")
+fs.writefile(`{TREE}/tables.luwu`, WITHOUT)
+expect(hear("bash_hook.luwu post", in_tree), `"{OLDER}"`)
+fs.writefile(`{TREE}/tables.luwu`, page(ALL))
+expect_none(hear("stop_hook.luwu", { session_id = SESSION }), "restored wording was reported")
+
+-- what the user asked for
+local allowed, said = run(`who.luwu permit {PAGE} "please rewrite the whole page"`)
+assert(not allowed, "a request nobody typed was accepted")
+expect(said, "the user typed no message with those words")
+allowed, said = run(`who.luwu permit {PAGE} "tables store values under keys"`)
+assert(not allowed, "an agent's words were accepted as a request")
+allowed, said = run(`who.luwu permit {PAGE} "make the rest of tables.luwu shorter"`)
+assert(allowed, `a typed request was refused: {said}`)
+expect_none(edit(OLDER, "The words are right."), "a requested change was refused")
+
+-- RFCs
+const LUWU = `{HOME}/Repositories/luwu`
+const BRANCHES = `{LUWU}/pipeline.ignore.d/branches`
+for _, folder in { BRANCHES, `{LUWU}/rfcs/flow`, `{LUWU}/VM/src` } do
+    fs.dir.ensure(folder, true)
+end
+--- A pipeline file about one branch with one RFC
+const function branch(name: string, rfc: string)
+    fs.writefile(`{BRANCHES}/{name}.luwon`, `return Branch \{\n    name = "{name}",\n    rfcs = \{\n        Rfc \{ {rfc} \},\n    \},\n\}\n`)
+end
+branch("traits", "path = \"rfcs/traits.md\", written_by = { \"sam\", \"alex\" }")
+branch("flow", "path = \"rfcs/flow\", drafted_by_agent = true")
+branch("mixed", "path = \"rfcs/mixed.md\", written_by = { \"sam\" }, drafted_by_agent = true")
+
+--- What the guard hook says about replacing `old` with `new` in the file at `path`
+const function edit_file(path: string, old: string, new: string): string
+    return hear("guard_hook.luwu", {
+        tool_input = {
+            file_path = path,
+            old_string = old,
+            new_string = new,
+        },
+    })
+end
+const SECTIONS = `# Tables\n\n{AGENT}\n\n{OLDER}\n\n{TYPED}\n`
+--- What the guard hook says about the same replacement in an RFC called `name`, the only one with these sentences
+const function edit_rfc(name: string, old: string, new: string): string
+    const path = `{LUWU}/rfcs/{name}.md`
+    fs.writefile(path, SECTIONS)
+    const heard = edit_file(path, old, new)
+    fs.removefile(path)
+    return heard
+end
+expect(edit_rfc("traits", AGENT, `{AGENT} They also hold nil.`), "Hold on:", "was written by sam and alex", "who.luwu permit")
+expect_none(edit_rfc("flow/guards", OLDER, "The words are right."), "an agent's draft couldn't be reworded")
+expect(edit_rfc("flow/guards", TYPED, "A table is a drawer."), "the user typed it in a message")
+expect(edit_rfc("mixed", OLDER, "The words are right."), `"{OLDER}"`)
+expect_none(edit_rfc("mixed", AGENT, "Tables hold values."), "an agent's part of an RFC couldn't be reworded")
+expect_none(edit_rfc("README", OLDER, "The words are right."), "a file that isn't an RFC was refused")
+const REQUEST = "make the rest of tables.luwu shorter"
+assert(run(`who.luwu permit {LUWU}/rfcs/traits.md "{REQUEST}"`), "a request for an RFC was refused")
+expect_none(edit_rfc("traits", AGENT, "Tables hold values."), "a requested RFC change was refused")
+
+-- comments
+const CODE = `{LUWU}/VM/src/ltable.cpp`
+const UPSTREAM = "Resizes the array part when it runs full."
+const TAGGED = "sam: this one stays slow on purpose for now"
+const PERSONAL = "I chose to raise here because nil hides mistakes."
+const PLAIN = "Gives the number of keys in the table."
+const LUWU_NOTE = "Luwu: upstream counts the nil keys here too."
+fs.writefile(CODE, `// {UPSTREAM}\nvoid resize(Table* t);\n`)
+--- Commits everything in the Luwu checkout as `name`
+const function commit(name: string)
+    const who = `-c user.name={name} -c user.email={name}@example.com`
+    const ran = process.shell(`{SETUP}; cd {LUWU}; git {who} add -A . && git {who} commit -qm x`)
+    assert(ran.ok, ran.stderr)
+end
+process.shell(`{SETUP}; cd {LUWU}; git init -q; git config user.email dev@example.com; git config user.name dev`)
+commit("sam")
+--- A comment above the function called `name`
+const function documented(comment: string, name: string): string
+    return `// {comment}\nvoid {name}(Table* t);\n`
+end
+const COMMENTED = documented(UPSTREAM, "resize")
+    .. documented(TAGGED, "slow")
+    .. documented(PERSONAL, "raise")
+    .. documented(PLAIN, "count")
+    .. documented(LUWU_NOTE, "countall")
+fs.writefile(CODE, COMMENTED)
+commit("dev")
+expect(edit_file(CODE, UPSTREAM, "Makes the array part bigger."), "git credits it to someone else", "add a separate comment")
+expect(edit_file(CODE, TAGGED, "sam: slow, on purpose"), "a person's name is on the comment")
+expect(edit_file(CODE, PERSONAL, "Raises, because nil hides mistakes."), "in the first person")
+expect_none(edit_file(CODE, PLAIN, "How many keys the table has."), "a plain comment couldn't be reworded")
+expect_none(edit_file(CODE, LUWU_NOTE, "Luwu: this skips nil keys."), "an agent's note about upstream couldn't be reworded")
+expect_none(edit_file(CODE, `// {UPSTREAM}\nvoid resize(Table* t);\n`, ""), "a comment couldn't go with its code")
+
+--- What an agent hears after `command` runs in the Luwu checkout
+const function after_command(command: string): string
+    const call = {
+        session_id = SESSION,
+        tool_use_id = "luwu",
+        cwd = LUWU,
+        tool_input = .{ command },
+    }
+    expect_none(hear("bash_hook.luwu pre", call), "a command was stopped before it ran")
+    const ran = process.shell(`sleep 0.05; {SETUP}; cd {LUWU}; {command}`)
+    assert(ran.ok, ran.stderr)
+    return hear("bash_hook.luwu post", call)
+end
+expect(after_command("sed -i 's/runs full/is full/' VM/src/ltable.cpp"), UPSTREAM, "put it back")
+commit("dev")
+expect_none(after_command("git checkout -q HEAD~1 -- VM/src/ltable.cpp && git checkout -q HEAD -- VM/src/ltable.cpp"), "a checkout was reported")
+const MERGE = "git checkout -qb side && sed -i 's/is full/has no room/' VM/src/ltable.cpp"
+process.shell(`{SETUP}; cd {LUWU}; {MERGE}`)
+commit("dev")
+expect_none(after_command("git checkout -q - && git merge -q --no-ff -m merged side"), "a merge was reported")
+
+-- the record outlives the transcript
+fs.removefile(TRANSCRIPT)
+expect(select(2, run(`who.luwu {PAGE}`)), `agent       2: {AGENT}`, `user        4: {TYPED}`)
+
+fs.removetree(HOME)
+return nil

@@ -1,0 +1,171 @@
+--[=[
+    A Claude Code `PostToolUse` hook for `Edit` and `Write`. It notes the prose the call touched for the stop hook to
+    check, and tells the agent right away about code that resembles existing code. `hook.sh` saves the hook's JSON to a file and runs `seal hook.luwu <that file>`.
+]=]
+const env = require("@std/env")
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const extract = require("@checks/prose/extract")
+const pending = require("./pending")
+const cpp_lint = require("@checks/cpp/cpp_lint")
+const copy_lint = require("@checks/copies/copy_lint")
+const cpp_growth = require("@checks/cpp/cpp_growth")
+const output = require("@std/io/output")
+const process = require("@std/process")
+
+const Json = serialization.Json
+
+type Hunk = {
+    newStart: number,
+    newLines: number,
+    lines: { string },
+}
+type ToolInput = {
+    file_path: string?,
+    content: string?,
+    old_string: string?,
+    new_string: string?,
+}
+type ToolResponse = {
+    structuredPatch: { Hunk }?,
+}
+--- Marks the numbers of the lines `hunk` added
+const function mark_added(added: { [number]: true? }, hunk: Hunk)
+    local number = hunk.newStart
+    for _, line in hunk.lines do
+        continue if line:startswith("-")
+
+        if line:startswith("+") then
+            added[number] = true
+        end
+        number += 1
+    end
+end
+
+const function touches(paragraph: extract.Paragraph, added: { [number]: true? }): boolean
+    for number = paragraph.first, paragraph.last do
+        return true if added[number]
+    end
+    return false
+end
+
+--- `content` as it was before `hunks` changed it
+const function before_hunks(content: string, hunks: { Hunk }): string
+    const now = content:split("\n")
+    const lines: { string } = {}
+    local at = 1
+    for _, hunk in hunks do
+        table.move(now, at, hunk.newStart - 1, #lines + 1, lines) -- appends the lines above the hunk
+        const old = {
+            for _, line in hunk.lines
+            when not line:startswith("+") and not line:startswith("\\")
+            -- allow(byte-cut): the first byte of a patch line is its marker
+            give line:sub(2)
+        }
+        table.move(old, 1, #old, #lines + 1, lines) -- appends what the hunk replaced
+        at = hunk.newStart + hunk.newLines
+    end
+    table.move(now, at, #now, #lines + 1, lines) -- appends the lines below the last hunk
+    return table.concat(lines, "\n")
+end
+
+--- What an `Edit` or `Write` call changed
+class HookInput implements Json
+    tool_input: ToolInput?
+    tool_response: ToolResponse?
+
+    --- The numbers of the lines the tool call added to `content`
+    function added_lines(self, content: string): { [number]: true? }
+        const added: { [number]: true? } = {}
+        const hunks = if self.tool_response then self.tool_response.structuredPatch else nil
+        if hunks and #hunks > 0 then
+            for _, hunk in hunks do
+                mark_added(added, hunk)
+            end
+            return added
+        end
+
+        -- a new file has no patch: every line of it counts as written
+        const tool_input = self.tool_input or return added
+        const written = tool_input.content or tool_input.new_string or return added
+        const new_lines: { [string]: true? } = {
+            for _, line in written:split("\n")
+            when line:trim() ~= ""
+            give [line] = true
+        }
+        for number, line in content:split("\n") when new_lines[line] do
+            added[number] = true
+        end
+        return added
+    end
+
+    --- What the file held before the call, given what it holds now
+    function old_content(self, content: string): string
+        const hunks = if self.tool_response then self.tool_response.structuredPatch else nil
+        return before_hunks(content, hunks) if hunks and #hunks > 0
+
+        const tool_input = self.tool_input or return content
+        return "" if tool_input.content
+
+        const new = tool_input.new_string or return content
+        return content:replace(new, tool_input.old_string or "")
+    end
+
+    --- Adds the C++ rules the call broke that don't refuse an edit to the list of `agent`
+    function note_cpp(self, agent: pending.Agent, path: string, content: string)
+        return if not cpp_lint.is_checked(path)
+
+        const old = self:old_content(content)
+        const found = cpp_lint.added(path, old, content)
+        pending.add(agent, cpp_lint.notes(path, cpp_lint.answered(found, "Tell")))
+        if cpp_growth.is_checked(path) then
+            pending.add(agent, cpp_growth.notes(.{ path, old, new = content }))
+        end
+    end
+
+    --- Notes the code the call wrote that existing code resembles. Gives what the agent has to hear right away.
+    function similar_code(self, agent: pending.Agent): string?
+        const path = (if self.tool_input then self.tool_input.file_path else nil) or return nil
+        const content = fs.file.try_read(path) or return nil
+        const found = copy_lint.answered(copy_lint.added(path, self:old_content(content), content), false)
+        pending.add(agent, { for _, each in found give each:note() })
+        return copy_lint.advice(found)
+    end
+
+    --- Adds the prose the call touched to the list of `agent`
+    function note(self, agent: pending.Agent)
+        const tool_input = self.tool_input or return;
+        const path = tool_input.file_path or return;
+        const content = fs.file.try_read(path) or return;
+        const added = self:added_lines(content)
+        const written: { pending.Written } = {
+            for _, paragraph in extract.paragraphs(path, content)
+            when touches(paragraph, added)
+            give {
+                path = path,
+                text = paragraph.text,
+                error = paragraph.error,
+                style = paragraph.style,
+            }
+        }
+        pending.add(agent, written)
+        self:note_cpp(agent, path, content)
+    end
+end
+
+-- a broken hook never gets in the agent's way
+pcall(function()
+    const text = fs.readfile(env.args[1])
+    const input = HookInput:Json:decode(text)
+    input:note(json.decode(text) :: pending.Agent)
+    return true
+end)
+const ok, advice = pcall(function()
+    const text = fs.readfile(env.args[1])
+    const input = HookInput:Json:decode(text)
+    return input:similar_code(json.decode(text) :: pending.Agent)
+end)
+if ok and typeof(advice) == "string" then
+    output.ewriteln(advice)
+    process.exit(2)
+end

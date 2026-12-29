@@ -1,0 +1,113 @@
+--[=[
+    A Claude Code `PreToolUse` hook for `Edit` and `Write`. It refuses a change to Luwu's C++ that breaks a rule in
+    `cpp_rules.luwu` or adds a `luaL_error` call. It also refuses C++, Luwu, Luau, and Rust code that copies a function or type the project
+    already has, or that adds to one that's too big. On the Luwu website it refuses to change wording that may be the user's.
+]=]
+const env = require("@std/env")
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const output = require("@std/io/output")
+const native = require("@checks/prose/native")
+const cpp_lint = require("@checks/cpp/cpp_lint")
+const copy_lint = require("@checks/copies/copy_lint")
+const oversized = require("@checks/copies/oversized")
+const projects = require("@checks/copies/projects")
+const wording = require("./wording")
+
+type ToolInput = {
+    file_path: string?,
+    content: string?,
+    old_string: string?,
+    new_string: string?,
+    replace_all: boolean?,
+}
+type HookInput = {
+    tool_input: ToolInput?,
+}
+
+--- The file's content once the edit is made, or nil when the edit doesn't fit the file
+const function edited(content: string, tool_input: ToolInput): string?
+    const new = tool_input.new_string or return tool_input.content
+    const old = tool_input.old_string or return nil
+    return new if old == ""
+    return content:replace(old, new) if tool_input.replace_all
+
+    const first = content:find(old, 1, true) or return nil
+    -- allow(byte-cut): both cuts are at the ends of an exact match
+    return content:sub(1, first - 1) .. new .. content:sub(first + #old)
+end
+
+--- What the C++ rules say about the edit, or nil
+const function broken_rules(path: string, tool_input: ToolInput): string?
+    const content = fs.file.try_read(path) or ""
+    const new = edited(content, tool_input) or return nil
+    const found = cpp_lint.added(path, content, new)
+    return cpp_lint.advice(path, cpp_lint.answered(found, "Refuse"))
+end
+
+--- What the edit copies from the rest of the project, or nil
+const function copied_code(path: string, tool_input: ToolInput): string?
+    const content = fs.file.try_read(path) or ""
+    const new = edited(content, tool_input) or return nil
+    return copy_lint.advice(copy_lint.answered(copy_lint.added(path, content, new), true))
+end
+
+--- What the edit adds to a function or type that's too big, or nil
+const function too_big(path: string, tool_input: ToolInput): string?
+    const content = fs.file.try_read(path) or ""
+    const new = edited(content, tool_input) or return nil
+    return oversized.advice(oversized.added(path, content, new))
+end
+
+--- What the edit does to wording that may be the user's, or nil
+const function changed_wording(path: string, tool_input: ToolInput): string?
+    const old = fs.file.try_read(path) or return nil
+    const new = edited(old, tool_input) or return nil
+    return wording.refusal(.{ path, old, new })
+end
+
+--- What's wrong with the `luaL_error` calls the edit adds, or nil
+const function new_raises(path: string, tool_input: ToolInput): string?
+    return nil if not native.is_luwu_source(path)
+
+    const new = tool_input.new_string or tool_input.content or return nil
+    const old = tool_input.old_string or fs.file.try_read(path) or ""
+    const before: { string } = { for _, line in old:split("\n") give line:trim() }
+    const structured = native.structured_errors(projects.luwu_root(path) or "")
+    return native.new_raises(path, before, new, structured)
+end
+
+--- What `check` gives, or nil when it fails. One broken check leaves the other working.
+const function attempt(check: (string, ToolInput) -> string?, path: string, tool_input: ToolInput): string?
+    const checked, advice = pcall(check, path, tool_input)
+    return if checked and type(advice) == "string" then advice else nil
+end
+
+--- Why the edit is refused, or nil
+const function refusal(input: HookInput): string?
+    const tool_input = input.tool_input or return nil
+    const path = tool_input.file_path or return nil
+    const checks = { copied_code, too_big }
+    if wording.is_watched(path) then
+        table.insert(checks, changed_wording)
+    end
+    if cpp_lint.is_checked(path) then
+        table.insert(checks, new_raises)
+        table.insert(checks, broken_rules)
+    end
+    const reasons = {
+        for _, check in checks
+        when const reason = attempt(check, path, tool_input)
+        give reason
+    }
+    return if #reasons > 0 then table.concat(reasons, "\n") else nil
+end
+
+const ok, reason = pcall(function()
+    return refusal(json.decode(fs.readfile(env.args[1])) :: HookInput)
+end)
+if ok and typeof(reason) == "string" then
+    output.ewriteln(reason)
+    process.exit(2)
+end

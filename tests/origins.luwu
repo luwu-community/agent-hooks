@@ -1,0 +1,217 @@
+--[=[
+    Tests for what counts as code that was there already. They build a small Luwu checkout with an `integration` branch
+    and a worktree in a scratch home folder, and run the real hooks and `dup.luwu` in it.
+]=]
+-- allow-file(ascii): git output, not prose
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const scratch_home = require("./scratch_home")
+
+const HERE = fs.path.cwd()
+const SEAL = scratch_home.SEAL
+const HOME = `/tmp/origin-tests-{math.random(1, 1e9)}`
+const SETUP = scratch_home.setup(HOME)
+const LUWU = `{HOME}/Repositories/luwu`
+const TRAITS = `{HOME}/Repositories/luwu-worktrees/traits`
+
+--- Runs `command` in the scratch home
+const function shell(command: string): process.RunResult
+    return process.shell(`{SETUP}; {command}`)
+end
+
+const function run(command: string)
+    const ran = shell(`set -e; {command}`)
+    assert(ran.ok, `{command} failed: {ran.stderr}`)
+end
+
+--- A function called `name` that's long enough to compare. `word` sets it apart from the others.
+const function body(name: string, word: string): string
+    return `int {name}(const {word}Pattern& pattern)\n\{\n    int {word}bits = 0;\n    for (const {word}Word& word : pattern.{word}words)\n`
+        .. `    \{\n        if (word.kind == {word}Kind::Own || word.kind == {word}Kind::Classes)\n            {word}bits |= {word}mask(word.kind);\n`
+        .. `        else\n            {word}bits &= ~{word}rest(word);\n    \}\n    return {word}finish({word}bits, pattern.{word}end);\n\}\n`
+end
+
+const function commit(root: string, file: string, content: string)
+    fs.writefile(`{root}/{file}`, content)
+    run(`cd {root}; git add -A; git -c user.name=t -c user.email=t@t commit -qm x`)
+end
+
+run(`mkdir -p {HOME}/.cache {LUWU}/Ast/src {HOME}/Repositories/luwu-worktrees {LUWU}/pipeline.ignore.d/branches; cd {LUWU}; git init -qb master`)
+run(`echo 'pipeline.ignore.d' >> {LUWU}/.git/info/exclude`)
+commit(LUWU, "Ast/src/Parser.cpp", body("baseBits", "base") .. body("movedBits", "moved"))
+run(`cd {LUWU}; git branch traits; git branch tags; git branch integration; git worktree add -q {TRAITS} traits; git checkout -q tags`)
+commit(LUWU, "Ast/src/Tags.cpp", body("tagBits", "tag"))
+commit(TRAITS, "Ast/src/Traits.cpp", body("traitBits", "trait"))
+run(`cd {LUWU}; git checkout -q integration; git -c user.name=t -c user.email=t@t merge -q tags traits -m m`)
+--- The branch each one is stacked on
+const STACK: { [string]: string? } = {
+    traits = "master",
+    tags = "traits",
+}
+for name, on in STACK when on do
+    fs.writefile(`{LUWU}/pipeline.ignore.d/branches/{name}.luwon`, `return Branch \{\n    name = "{name}",\n    on = "{on}",\n\}\n`)
+end
+
+--- What a hook says about writing `content` to the file `name` on `traits`, and whether it refuses the edit
+const function guard(name: string, content: string): (boolean, string)
+    const input = `{HOME}/input.json`
+    const tool_input = {
+        file_path = `{TRAITS}/{name}`,
+        content = content,
+    }
+    fs.writefile(input, json.encode(.{ tool_input }))
+    const ran = shell(`{SEAL} {HERE}/hooks/guard_hook.luwu {input}`)
+    return not ran.ok, ran.stderr
+end
+
+--- What the hook in the module `name` says about `input`, and "" when it says nothing
+const function hear(name: string, input: json.JsonData): string
+    const file = `{HOME}/heard.json`
+    fs.writefile(file, json.encode(input))
+    const ran = shell(`{SEAL} {HERE}/hooks/{name} {file}`)
+    return if ran.ok then "" else ran.stderr
+end
+
+--- What `dup.luwu` prints for `args` on `traits`
+const function dup(args: string): string
+    return shell(`cd {TRAITS}; {SEAL} {scratch_home.LINTER}/cli/copies.luwu {args}`).stdout
+end
+
+const function expect(text: string, ...: string)
+    for _, mention in { ... } do
+        assert(text:contains(mention), `expected {mention} in: {text}`)
+    end
+end
+
+const NEW = "Ast/src/New.cpp"
+local refused, said = guard(NEW, body("otherBits", "base"))
+assert(refused, "a copy of older code passed")
+expect(said, `{TRAITS}/Ast/src/Parser.cpp:1`, "baseBits")
+
+refused, said = guard(NEW, body("otherBits", "tag"))
+assert(refused, "a copy of another branch's code passed")
+expect(said, "tagBits on branch tags", `Move "tagBits" down`)
+
+refused, said = guard(NEW, body("otherBits", "trait"))
+assert(refused, "a copy of an earlier commit's code passed")
+expect(said, `{TRAITS}/Ast/src/Traits.cpp:1`, "traitBits")
+const LOOSE = body("otherBits", "trait"):replace("rest(word)", "rest(word, 1)")
+refused, said = guard(NEW, LOOSE)
+assert(not refused and said == "", `code like the branch's own counted as a copy: {said}`)
+refused, said = guard("Ast/src/Same.cpp", body("traitBits", "trait"))
+assert(refused, "a copy with the name of an earlier commit's code passed")
+expect(said, "If you're moving it")
+
+refused, said = guard(NEW, body("oneBits", "fresh") .. body("twoBits", "fresh"))
+assert(not refused, `code from the same edit counted as older: {said}`)
+
+-- moved code: the old one goes first
+refused, said = guard(NEW, body("movedBits", "moved"))
+assert(refused, "a copy passed because it kept the name")
+expect(said, "If you're moving it, delete that one first")
+const SESSION = "origins"
+const function finish(): string
+    return hear("stop_hook.luwu", { session_id = SESSION })
+end
+-- the same through a command
+const call = {
+    session_id = SESSION,
+    tool_use_id = "call",
+    cwd = TRAITS,
+    tool_input = { command = "cat >> Ast/src/New.cpp <<EOF" },
+}
+--- What the agent hears after a command that leaves `content` in the new file
+const function written_by_command(content: string): string
+    assert(hear("bash_hook.luwu pre", call) == "", "a command was stopped before it ran")
+    run("sleep 0.05")
+    fs.writefile(`{TRAITS}/{NEW}`, content)
+    return hear("bash_hook.luwu post", call)
+end
+expect(written_by_command(body("movedBits", "moved")), "If you're moving it, delete that one first")
+expect(finish(), "If you're moving it, delete that one first")
+fs.removefile(`{TRAITS}/{NEW}`)
+expect(written_by_command(body("movedBits", "moved")), "If you're moving it, delete that one first")
+fs.writefile(`{TRAITS}/Ast/src/Parser.cpp`, body("baseBits", "base"))
+said = finish()
+assert(said == "", `a finished move was reported: {said}`)
+fs.removefile(`{TRAITS}/{NEW}`)
+refused, said = guard(NEW, body("movedBits", "moved"))
+assert(not refused, `moved code was refused: {said}`)
+expect(written_by_command(body("otherBits", "tag")), "tagBits on branch tags")
+expect(finish(), "tagBits on branch tags")
+fs.removefile(`{TRAITS}/{NEW}`)
+refused, said = guard(NEW, body("renamedBits", "moved"))
+assert(not refused, `a copy of deleted code was refused: {said}`)
+
+-- code that's too big to add to
+--- A function with `count` nested branches of three lines and three points each
+const function tangled(name: string, count: number): string
+    const branches = { for number = 1, count give `    if (ready{number}(word))\n        for (int bit : bits{number}(word))\n            take{number}(bit);\n` }
+    return `int {name}(int word)\n\{\n{table.concat(branches)}\}\n`
+end
+commit(TRAITS, "Ast/src/Big.cpp", tangled("readAll", 30))
+refused, said = guard("Ast/src/Big.cpp", tangled("readAll", 37))
+assert(refused, "a big function got bigger")
+expect(said, "[long-function]", `"readAll" has 111 lines`, "21 lines and 21 points more")
+refused, said = guard("Ast/src/Big.cpp", tangled("readAll", 31))
+assert(not refused, `a small fix was refused: {said}`)
+refused, said = guard(NEW, tangled("readAll", 30))
+expect(said, "[copied-code]")
+assert(not said:contains("[long-function]"), "moved code was called too big")
+const FRESH = tangled("writeAll", 30)
+    :replace("ready", "written")
+    :replace("take", "put")
+    :replace("bits", "words")
+refused, said = guard("Ast/src/Fresh.cpp", FRESH)
+assert(refused, "a new function started out too big")
+expect(said, `"writeAll" starts out with`)
+expect(written_by_command(FRESH), "[long-function]", `"writeAll" starts out with`)
+expect(finish(), "[long-function]")
+fs.removefile(`{TRAITS}/{NEW}`)
+commit(TRAITS, "Ast/src/Big.cpp", "int gone;\n")
+
+-- `integration` still has code that a later commit on the branch deleted
+commit(TRAITS, "Ast/src/Traits.cpp", "int kept;\n")
+refused, said = guard(NEW, body("otherBits", "trait"))
+assert(not refused, `a copy of code the branch deleted was refused: {said}`)
+expect(dup("names traitBits"), "Nothing in")
+commit(TRAITS, "Ast/src/Traits.cpp", body("traitBits", "trait"))
+
+-- code that `integration` doesn't have yet
+commit(TRAITS, "Ast/src/Late.cpp", body("lateBits", "late"))
+refused, said = guard(NEW, body("otherBits", "late"))
+assert(refused, "a copy of code that's only on this branch passed")
+expect(said, `{TRAITS}/Ast/src/Late.cpp:1`)
+fs.writefile(`{TRAITS}/Ast/src/Draft.cpp`, body("draftBits", "draft"))
+refused, said = guard(NEW, body("otherBits", "draft"))
+assert(not refused, `a copy of uncommitted code was refused: {said}`)
+fs.removefile(`{TRAITS}/Ast/src/Draft.cpp`)
+
+-- of two commits on the branch, only the later one has the copy
+commit(TRAITS, "Ast/src/Later.cpp", body("laterBits", "late"))
+const by_commit = dup("check")
+expect(by_commit, `"laterBits" copies existing code`, "lateBits", "1 found")
+-- one commit with both has none
+commit(TRAITS, "Ast/src/Both.cpp", body("oneBits", "both") .. body("twoBits", "both"))
+expect(dup("check"), "1 found")
+commit(TRAITS, "Ast/src/Later.cpp", "int gone;\n")
+-- two commits to one file
+commit(TRAITS, "Ast/src/Late.cpp", body("lateBits", "late") .. body("againBits", "late"))
+expect(dup("check"), `"againBits" copies existing code`, "1 found")
+commit(TRAITS, "Ast/src/Late.cpp", body("lateBits", "late"))
+
+-- the command line version
+fs.writefile(`{TRAITS}/{NEW}`, body("otherBits", "base") .. body("traitBits", "trait") .. body("tagBits", "tag"))
+const checked = dup("check")
+expect(checked, `"otherBits" copies existing code`, `"tagBits" copies existing code`, "on branch tags", `"traitBits" is also at`, "3 found")
+expect(dup("check traits"), "3 found")
+expect(dup("names base bits"), "Ast/src/Parser.cpp:1  baseBits", "int baseBits(const basePattern& pattern)")
+expect(dup("names tag_bits"), "tagBits")
+fs.removefile(`{TRAITS}/{NEW}`)
+expect(dup("check"), "No copies found.")
+expect(dup("names tagBits"), `{LUWU}/Ast/src/Tags.cpp:1  tagBits  (only on tags)`)
+expect(dup("names nothing_like_this"), "Nothing in")
+
+fs.removetree(HOME)
+return nil

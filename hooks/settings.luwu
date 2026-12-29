@@ -1,0 +1,20 @@
+--[=[
+    Paths that only the hooks need. The linter's `config.luwu` has the ones for projects. `config.luwon` in this repository can
+    set another path for each. Copy `config.example.luwon` to make one.
+]=]
+-- allow-file(ascii): paths, not prose
+const fs = require("@std/fs")
+const vars = require("@std/env/vars")
+const config = require("@checks/shared/config")
+
+--- This repository's folder
+export ROOT: string = (debug.info(1, "s")):match("(/.*)/hooks/[^/]*$") or fs.path.cwd()
+
+const path_of = config.settings(vars.get("AGENT_HOOKS_CONFIG") or `{ROOT}/config.luwon`)
+
+--- The seal that runs the hooks. It has to be one built with Luwu.
+export SEAL: string = path_of("seal", vars.get("AGENT_HOOKS_SEAL") or "seal")
+--- The folder with Claude Code's transcripts
+export TRANSCRIPTS: string = path_of("transcripts", `{vars.get("CLAUDE_CONFIG_DIR") or `{config.HOME}/.claude`}/projects`)
+--- The folder for what can't be made again: who wrote which sentence
+export RECORDS: string = path_of("records", `{vars.get("XDG_DATA_HOME") or `{config.HOME}/.local/share`}/agent-hooks`)

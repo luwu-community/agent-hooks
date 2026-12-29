@@ -1,0 +1,50 @@
+--[=[
+    The prose an agent has written and not yet been told about. The `Edit` and `Bash` hooks add to the list. The stop
+    hook reads the list when the agent finishes, to avoid interrupting a task.
+]=]
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const config = require("@checks/shared/config")
+const advice = require("@checks/shared/advice")
+
+--- The folder the hooks keep their notes in
+export STATE = `{config.CACHE}/prose-gate`
+
+--- One paragraph an agent wrote, as the hooks noted it
+export type Written = advice.Written
+
+--- The hook input fields that say which agent is writing
+export type Agent = {
+    session_id: string?,
+    agent_id: string?,
+}
+
+--- The file holding the list of `agent`
+export function path_for(agent: Agent): string
+    return `{STATE}/pending-{agent.session_id or "unknown"}-{agent.agent_id or "main"}.json`
+end
+
+--- What `agent` has written and not been told about
+export function load(agent: Agent): { Written }
+    const text = fs.file.try_read(path_for(agent)) or return {}
+    return json.decode(text) :: { Written }
+end
+
+--- Adds `written` to the list of `agent`
+export function add(agent: Agent, written: { Written })
+    return if #written == 0
+
+    fs.dir.ensure(STATE, true)
+    const all = load(agent)
+    for _, entry in written do
+        table.insert(all, entry)
+    end
+    fs.writefile(path_for(agent), json.encode(all))
+end
+
+--- Empties the list of `agent`
+export function clear(agent: Agent)
+    if fs.path.exists(path_for(agent)) then
+        fs.removefile(path_for(agent))
+    end
+end

@@ -1,0 +1,10 @@
+{
+  "languageMode": "strict",
+  "aliases": {
+    "checks": "../house-rules/checks/",
+    "hooks": "./hooks/",
+    "extra": "./.seal/extra/",
+    "std": "./.seal/typedefs/std/",
+    "interop": "./.seal/typedefs/interop/"
+  }
+}

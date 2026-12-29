@@ -1,0 +1,287 @@
+--[=[
+    Compares Luwu's git branches with the files that describe each branch for Luwu's pipeline. A new branch needs a file in
+    `pipeline.ignore.d/branches`. Work that a rebuild of `integration` brings in should be in its branch's notes, and the
+    agent that ran the rebuild gets one reminder when it isn't.
+]=]
+-- allow-file(ascii): branch names and git output, not prose
+const fs = require("@std/fs")
+const process = require("@std/process")
+const str = require("@std/str")
+const config = require("@checks/shared/config")
+const origins = require("@checks/copies/origins")
+const pending = require("./pending")
+
+const Json = serialization.Json
+
+const CHECKOUT = origins.INTEGRATION
+const WORKTREES = config.LUWU_WORKTREES
+const HISTORY = `{CHECKOUT}/pipeline.ignore.d/history`
+--- Whether this checkout has the pipeline at all. Most clones of Luwu don't.
+const HAS_PIPELINE = fs.path.exists(`{CHECKOUT}/pipeline.ignore.d/branches`)
+--- What the names of temporary branches start with
+const TEMPORARY: { string } = { "scratch", "backup/", "resolved/" }
+--- The git commands that can make a branch or a worktree
+const BRANCH_MAKERS: { string } = { "branch", "worktree", "checkout", "switch", "fetch" }
+--- The most commits listed for one branch
+const MAX_SUBJECTS = 3
+
+--- The name noted for a branch without a file
+export RULE = "branch-file"
+
+type Agent = pending.Agent
+
+type Head = {
+    read name: string,
+    tip: string,
+    --- whether its worktree is in the folder that `integration` is built from
+    in_pipeline: boolean,
+}
+
+--- The branches that had no file before a command ran
+class Known implements Json
+    heads: { string }
+end
+
+--- A rebuild that an agent started
+class Rebuild implements Json
+    --- what `integration` pointed to before it
+    old: string
+    --- when `integration` got there, in seconds since 1970
+    since: number
+end
+
+--- The hashes of the commits a rebuild added to `integration`
+type Added = { [string]: true? }
+
+type Commit = {
+    subject: string,
+    time: number,
+}
+
+const function has_file(branch: string): boolean
+    return fs.path.exists(origins.branch_file(branch))
+end
+
+const function is_temporary(branch: string): boolean
+    for _, prefix in TEMPORARY when branch:startswith(prefix) do
+        return true
+    end
+    return false
+end
+
+--- The branches that need a file and have none
+const function without_file(): { Head }
+    const format = "--format=%(objectname) %(refname:lstrip=2) %(worktreepath)"
+    return {
+        for _, line in origins.git_lines(CHECKOUT, "for-each-ref", format, "refs/heads") do
+            const tip, name, worktree = line:match("^(%x+) (%S+) ?(.*)$")
+            continue if not tip or not name or name is "master" | "integration"
+
+            const in_pipeline = worktree ~= nil and worktree ~= "" and fs.path.parent(worktree) == WORKTREES
+            continue if is_temporary(name) and not in_pipeline
+            continue if has_file(name)
+
+            give .{ name, tip, in_pipeline }
+    }
+end
+
+--- Names a branch for [Known]. A branch that gets a worktree in the pipeline's folder counts as new.
+const function key_of(head: Head): string
+    return `{head.name} {head.in_pipeline}`
+end
+
+const function makes_branches(command: string): boolean
+    return true if command:contains("gh pr checkout")
+
+    for _, word in BRANCH_MAKERS when command:find(`%f[%w]git%f[%W][^\n;|&]*%s{word}%f[%W]`) do
+        return true
+    end
+    return false
+end
+
+--- Whether `command` runs the script that rebuilds `integration`, and doesn't only read it
+const function rebuilds(command: string): boolean
+    return false if command:contains("--check-only")
+
+    for runner in command:gmatch("([^%s;|&()]+)%s+[^%s;|&]*integration%.luwu") do
+        return true if runner:endswith("seal") or runner:endswith("scl") or runner:contains("$")
+    end
+    return false
+end
+
+const function known_file(call: string): string
+    return `{pending.STATE}/branches-{call}.json`
+end
+
+const function rebuild_file(agent: Agent): string
+    return `{pending.STATE}/rebuild-{agent.session_id or "unknown"}-{agent.agent_id or "main"}.json`
+end
+
+const function tip_of(branch: string): string?
+    return origins.git_lines(CHECKOUT, "rev-parse", "-q", "--verify", branch)[1]
+end
+
+--- Records what git has before `command` runs. `call` names this run of it.
+export function before(agent: Agent, command: string, call: string)
+    return if not HAS_PIPELINE
+
+    if makes_branches(command) then
+        const known = Known { heads = { for _, head in without_file() give key_of(head) } }
+        fs.dir.ensure(pending.STATE, true)
+        fs.writefile(known_file(call), Json.encode(known))
+    end
+    return if not rebuilds(command)
+
+    const tip = tip_of("integration") or return;
+    -- the newest reflog entry, printed as `integration@{<seconds>}`
+    const moved = origins.git_lines(CHECKOUT, "reflog", "show", "-1", "--date=unix", "--format=%gd", "integration")[1]
+    const moved_at = tonumber((moved or ""):match("@{(%d+)}")) or os.time()
+    fs.dir.ensure(pending.STATE, true)
+    const rebuild = Rebuild {
+        old = tip,
+        since = moved_at,
+    }
+    fs.writefile(rebuild_file(agent), Json.encode(rebuild))
+end
+
+const function advice(branch: string): string
+    return `"{branch}" is a Luwu branch without a pipeline file. Create {origins.branch_file(branch)} now: copy another branch's file, then set `
+        .. `\`name\`, \`about\`, \`on\`, \`merges\`, and \`fflags\` (PIPELINE.CLAUDE.md, "Branches"). For temporary work, delete the branch and `
+        .. "use `git worktree add --detach`."
+end
+
+--- Notes the branches that `command` made without a file, and gives what the agent has to hear
+export function new_branches(agent: Agent, command: string, call: string): { string }
+    const saved = fs.file.try_read(known_file(call)) or return {}
+    fs.removefile(known_file(call))
+
+    const known = {
+        for _, key in Known:Json:decode(saved).heads
+        give [key] = true
+    }
+    -- another session can make a branch while this command runs, and then the command doesn't name it
+    const has_variables = command:contains("$")
+    const made = {
+        for _, head in without_file()
+        when not known[key_of(head)]
+        when has_variables or command:contains(head.name)
+        give head
+    }
+    const notes: { pending.Written } = {
+        for _, head in made
+        give {
+            path = head.name,
+            text = head.tip,
+            rule = RULE,
+        }
+    }
+    pending.add(agent, notes)
+    return { for _, head in made give advice(head.name) }
+end
+
+--- What's still wrong with a noted `branch`, or nil when it has a file, is gone, or was merged into a branch with a file
+export function remaining(branch: string, first_tip: string): string?
+    return nil if has_file(branch)
+
+    const tip = tip_of(`refs/heads/{branch}`) or return nil
+    if tip ~= first_tip then
+        for
+            _, holder in origins.git_lines(CHECKOUT, "for-each-ref", "--format=%(refname:lstrip=2)", `--contains={tip}`, "refs/heads")
+            when holder ~= branch
+            when has_file(holder)
+        do
+            return nil
+        end
+    end
+    return advice(branch)
+end
+
+--- The commits in `added` that `branch` made itself, newest first. Merges and glue don't count.
+const function own_commits(branch: string, old: string, added: Added): { Commit }
+    const args = { "log", "--no-merges", "--format=%H %ct %s", `refs/heads/{branch}`, "--not", old, "master" }
+    local below = origins.branches_under(branch)
+    if below[1] == "integration" then
+        -- this one merges every other branch
+        below = {
+            for _, name in origins.git_lines(CHECKOUT, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads")
+            when name ~= branch and name ~= "integration" and has_file(name)
+            give name
+        }
+    end
+    for _, name in below when tip_of(`refs/heads/{name}`) do
+        table.insert(args, `refs/heads/{name}`)
+    end
+    return {
+        for _, line in origins.git_lines(CHECKOUT, table.unpack(args)) do
+            const hash, time, subject = line:match("^(%x+) (%d+) (.*)$")
+            continue if not hash or not added[hash]
+            continue if not subject or subject:startswith("integration glue:")
+
+            give .{ subject, time = tonumber(time) or 0 }
+    }
+end
+
+--- Whether the file of `branch` changed or its history got an entry after `since`
+const function has_new_notes(branch: string, since: number): boolean
+    const found = process.run({
+        program = "find",
+        args = { origins.branch_file(branch), HISTORY, "-name", "*.luwon", "-newermt", `@{since}` },
+    })
+    for _, path in str.splitlines(found.stdout) do
+        return true if path == origins.branch_file(branch)
+
+        -- `2026-12-29-0959-tags-2.luwon` is the second entry about `tags` in that minute
+        const subject = path:match("/%d+%-%d+%-%d+%-%d+%-([^/]+)%.luwon$") or continue
+        return true if subject == branch or subject:gsub("%-%d+$", "") == branch
+    end
+    return false
+end
+
+--- The line about `branch` when the rebuild brought in work that its notes don't have
+const function missing_notes(branch: string, rebuild: Rebuild, added: Added): string?
+    const commits = own_commits(branch, rebuild.old, added)
+    return nil if #commits == 0
+    -- notes written before the work was committed count
+    return nil if has_new_notes(branch, math.min(rebuild.since, commits[#commits].time))
+
+    const subjects = {
+        for index, commit in commits
+        when index <= MAX_SUBJECTS
+        give commit.subject
+    }
+    const more = if #commits > MAX_SUBJECTS then `, and {#commits - MAX_SUBJECTS} more` else ""
+    return `- {branch}: {table.concat(subjects, "; ")}{more}`
+end
+
+--- The reminder about the last rebuild that `agent` ran, or nil. It's given once, when `integration` has moved.
+export function reminder(agent: Agent): string?
+    const saved = fs.file.try_read(rebuild_file(agent)) or return nil
+    const rebuild = Rebuild:Json:decode(saved)
+    const new = tip_of("integration")
+    return nil if new == nil or new == rebuild.old
+
+    fs.removefile(rebuild_file(agent))
+    const added = {
+        for _, hash in origins.git_lines(CHECKOUT, "rev-list", "--no-merges", new, "--not", rebuild.old)
+        give [hash] = true
+    }
+    const ahead = origins.git_lines(
+        CHECKOUT,
+        "for-each-ref",
+        "--format=%(refname:lstrip=2)",
+        `--no-merged={rebuild.old}`,
+        "refs/heads"
+    )
+    const lines = {
+        for _, branch in ahead
+        when has_file(branch)
+        when const line = missing_notes(branch, rebuild, added)
+        give line
+    }
+    return nil if #lines == 0
+
+    return `Reminder: \`integration\` now has work that these branches' pipeline notes don't mention:\n{table.concat(lines, "\n")}\n`
+        .. "For work the user asked for, run `seal pipeline.ignore.d/branches.luwu record <branch> \"<what the user asked>\" \"<what you did>\"` "
+        .. "in the main checkout. If the work changed what a branch does, its flags, or what it builds on, update its file in "
+        .. "`pipeline.ignore.d/branches` too. Skip this for mechanical changes."
+end

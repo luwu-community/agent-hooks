@@ -1,0 +1,18 @@
+--[=[
+    Tells a `Bash` command that may write files from one that only reads
+]=]
+
+--- What a command that writes files looks like. Anything else isn't looked at.
+const WRITERS: { string } = {
+    "%f[%w_]seal%f[^%w_%-]", "release/seal", "%$seal", "%f[%w]scl%f[%W]", "python[%d%.]*", "%f[%w]uv run",
+    "%f[%w]node%f[%W]", "%f[%w]perl%f[%W]", "sed %-i", "%f[%w]tee%f[%W]", "%f[%w]patch%f[%W]", "git apply", "<<",
+    "[^2=%-&]>%s*[^&%s/]",
+}
+--- Whether the shell `command` might write a file
+export function can_write(command: string): boolean
+    for _, pattern in WRITERS when command:find(pattern) do
+        return true
+    end
+    return false
+end
+
