@@ -1,4 +1,4 @@
---- Tests for `hook.sh prompt`, which runs the user's own script on each prompt
+--- Tests that `hook.sh prompt` adds a script's output to a prompt and never blocks one
 -- allow-file(ascii): paths, not prose
 const fs = require("@std/fs")
 const process = require("@std/process")
