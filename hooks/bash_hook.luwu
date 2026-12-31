@@ -21,6 +21,7 @@ const origins = require("@checks/copies/origins")
 const pipeline = require("./pipeline")
 const oversized = require("@checks/copies/oversized")
 const projects = require("@checks/copies/projects")
+const terms = require("./terms")
 const wording = require("./wording")
 const writes = require("./writes")
 const output = require("@std/io/output")
@@ -200,7 +201,7 @@ end
 --- What the agent has to hear about `change` right away. A check that fails leaves the others in place.
 const function checked(change: copies.Change, agent: pending.Agent): { string }
     return {
-        for _, check in { check_rules, check_growth, check_size, check_copies, wording.removed_by_command } do
+        for _, check in { check_rules, check_growth, check_size, check_copies, wording.removed_by_command, terms.added_by_command } do
             const ran, said = pcall(check, change, agent)
             continue if not ran or type(said) ~= "string"
 
@@ -210,7 +211,7 @@ end
 
 --- Whether one of the checks above looks at the file at `path`
 const function is_checked_code(path: string): boolean
-    return cpp_lint.is_checked(path) or projects.is_compared(path) or wording.is_watched(path)
+    return cpp_lint.is_checked(path) or projects.is_compared(path) or wording.is_watched(path) or terms.is_watched(path)
 end
 
 --- What `pre` saw, for `post` to compare with

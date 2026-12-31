@@ -59,6 +59,18 @@ The [house-rules pages](https://github.com/luwu-community/house-rules#the-rules)
 
 C++ and size rules only look at what the agent changed. Older problems and moved code aren't flagged.
 
+### "Table field" in Luwu
+
+A table in Luwu has properties, which are made of a key and a value. Only classes, objects, and traits have fields. In Luwu's checkout
+and its worktrees, `hooks/terms.luwu` blocks text that calls a table's property a field:
+
+- An `Edit` or `Write` that adds "table field" to a comment, a doc, or an error message is refused. So is one that adds a name such
+  as `tableField`, unless the last commit already has that name.
+- After a command that did the same, the agent hears about it right away. The stop hook holds the agent back until the text is fixed.
+
+Text that was already there passes, and so do quoted phrases, `CLAUDE.md` files, and vendored code. An `allow(table-field): <why>`
+comment above the text lets it through.
+
 ### Luwu branches and their pipeline files
 
 Two checks in `hooks/pipeline.luwu` look at Luwu's git branches after a command runs. They only run in a checkout that has the

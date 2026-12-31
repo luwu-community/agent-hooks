@@ -18,6 +18,7 @@ const copy_lint = require("@checks/copies/copy_lint")
 const cpp_growth = require("@checks/cpp/cpp_growth")
 const oversized = require("@checks/copies/oversized")
 const pipeline = require("./pipeline")
+const terms = require("./terms")
 const wording = require("./wording")
 
 --- The most problems reported at once
@@ -62,6 +63,8 @@ const function problems_with(entry: pending.Written): { Found }
     const problems = prose.problems(name, entry.text, kind)
     return {
         for _, problem in problems
+        -- `terms.remaining` reports this one, and knows about `allow` comments
+        when not (terms.is_watched(entry.path) and problem:contains(`[{terms.RULE}]`))
         give .{ priority, problem }
     }
 end
@@ -134,6 +137,7 @@ const function still_wrong(written: { pending.Written }): { Found }
                 when is_copy then repeated_code(entry)
                 case is "oversized" then as_found(oversized.remaining(entry.path, entry.text))
                 when name == wording.RULE then as_found(wording.remaining(entry.path, entry.text, entry.style or entry.text))
+                when name == terms.RULE then as_found(terms.remaining(entry.path, entry.text))
                 when name == pipeline.RULE then as_found(pipeline.remaining(entry.path, entry.text))
                 else broken_rule(entry, name)
             seen[line] = true

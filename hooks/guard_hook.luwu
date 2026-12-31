@@ -1,7 +1,8 @@
 --[=[
     A Claude Code `PreToolUse` hook for `Edit` and `Write`. It refuses a change to Luwu's C++ that breaks a rule in
     `cpp_rules.luwu` or adds a `luaL_error` call. It also refuses C++, Luwu, Luau, and Rust code that copies a function or type the project
-    already has, or that adds to one that's too big. On the Luwu website it refuses to change wording that may be the user's.
+    already has, or that adds to one that's too big. On the Luwu website it refuses to change wording that may be the user's. In
+    Luwu's repository it refuses text that says a table has fields.
 ]=]
 const env = require("@std/env")
 const fs = require("@std/fs")
@@ -13,6 +14,7 @@ const cpp_lint = require("@checks/cpp/cpp_lint")
 const copy_lint = require("@checks/copies/copy_lint")
 const oversized = require("@checks/copies/oversized")
 const projects = require("@checks/copies/projects")
+const terms = require("./terms")
 const wording = require("./wording")
 
 type ToolInput = {
@@ -67,6 +69,13 @@ const function changed_wording(path: string, tool_input: ToolInput): string?
     return wording.refusal(.{ path, old, new })
 end
 
+--- What the edit says about tables in the wrong words, or nil
+const function wrong_terms(path: string, tool_input: ToolInput): string?
+    const old = fs.file.try_read(path) or ""
+    const new = edited(old, tool_input) or return nil
+    return terms.refusal(.{ path, old, new })
+end
+
 --- What's wrong with the `luaL_error` calls the edit adds, or nil
 const function new_raises(path: string, tool_input: ToolInput): string?
     return nil if not native.is_luwu_source(path)
@@ -91,6 +100,9 @@ const function refusal(input: HookInput): string?
     const checks = { copied_code, too_big }
     if wording.is_watched(path) then
         table.insert(checks, changed_wording)
+    end
+    if terms.is_watched(path) then
+        table.insert(checks, wrong_terms)
     end
     if cpp_lint.is_checked(path) then
         table.insert(checks, new_raises)

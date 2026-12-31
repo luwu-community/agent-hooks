@@ -1,0 +1,165 @@
+--[=[
+    Keeps "table field" out of Luwu's repository. A table has properties, which are made of a key and a value. Only
+    classes, objects, and traits have fields. Text that was there before a change isn't looked at.
+]=]
+const fs = require("@std/fs")
+const process = require("@std/process")
+const allow = require("@checks/shared/allow")
+const config = require("@checks/shared/config")
+const copies = require("@checks/copies/copies")
+const extract = require("@checks/prose/extract")
+const rules = require("@checks/prose/rules")
+const sentences = require("@checks/prose/sentences")
+const pending = require("./pending")
+
+--- The name of the rule in the linter, in `allow(...)` comments, and in the notes for the stop hook
+export RULE = "table-field"
+
+type Set = { [string]: true? }
+
+const function luwu_root(path: string): string?
+    return if path:contains("/extern/") then nil else config.luwu_root(path)
+end
+
+--- Whether the file at `path` is one of Luwu's
+export function is_watched(path: string): boolean
+    return luwu_root(path) ~= nil and not extract.is_skipped(path)
+end
+
+--- Whether `text` has the word "field" or a name with it. This is a quick test that rules out most text.
+const function mentions_field(text: string): boolean
+    return text:contains("ield") or text:contains("IELD")
+end
+
+--- Whether a line that `change` adds could make a sentence or a name wrong. Reading all the text of a large file takes seconds.
+const function may_add_field(change: copies.Change): boolean
+    const old: Set = { for _, line in change.old:split("\n") give [line] = true }
+    for _, line in change.new:split("\n") when not old[line] do
+        return true if mentions_field(line) or line:find("[Tt]able") or line:find("[Rr]ecord")
+    end
+    return false
+end
+
+--- Whether `sentence` says "table field", or calls a table's property a field in another way the linter knows
+const function misuses_field(sentence: string): boolean
+    const words = sentences.lowercase_words(sentence)
+    for index, word in words when word is "field" | "fields" do
+        return true if words[index - 1] is "table" | "tables" | "table's"
+    end
+    for _, rule in rules.RULES when rule.name == RULE do
+        return rule.breaks(sentence)
+    end
+    return false
+end
+
+--- Whether an `allow` comment is on one of the lines from `first` to `last`, or on the line above
+const function is_accepted(lines: { string }, first: number, last: number): boolean
+    for number = math.max(first - 1, 1), math.min(last, #lines) do
+        return true if allow.accepts(lines[number], "//", RULE) or allow.accepts(lines[number], "--", RULE)
+    end
+    return false
+end
+
+--- The sentences in `content` that call a table's property a field
+const function wrong_sentences(path: string, content: string): Set
+    const lines = content:split("\n")
+    return {
+        for _, paragraph in extract.paragraphs(path, content)
+        when not paragraph.style and mentions_field(paragraph.text)
+        when not is_accepted(lines, paragraph.first, paragraph.last)
+        for _, sentence in sentences.split(paragraph.text)
+        when misuses_field(sentence)
+        give [sentence] = true
+    }
+end
+
+--- Whether `code` has "table field" inside a name. "Metatable field" is fine, because a metatable's fields are metamethods.
+const function says_table_field(code: string): boolean
+    const plain = code
+        :lowercase()
+        :replace("_", "")
+        :replace("metatablefield", "")
+    return plain:contains("tablefield")
+end
+
+--- The names in the code `content` that say "table field", such as `tableField`
+const function wrong_names(path: string, content: string): Set
+    return {} if not extract.has_comments(path)
+
+    const lines = content:split("\n")
+    return {
+        for number, line in lines
+        when mentions_field(line) and says_table_field(line)
+        when not is_accepted(lines, number, number)
+        for name in line:gmatch("[%w_\128-\255]+") do -- allow(unicode): the bytes past 127 keep Unicode names whole
+            continue if not says_table_field(name)
+
+            give [name] = true
+    }
+end
+
+--- Whether the last commit in `root` already has `name`, as it does upstream's `TableField`
+const function is_older_name(root: string, name: string): boolean
+    return process.run({
+        program = "git",
+        args = { "-C", root, "grep", "-qwF", name, "HEAD" },
+    }).ok
+end
+
+--- The sentences and names that `change` adds
+const function added(change: copies.Change): { string }
+    const root = luwu_root(change.path) or return {}
+    return {} if not is_watched(change.path) or not may_add_field(change)
+
+    const old_sentences = wrong_sentences(change.path, change.old)
+    const found = {
+        for sentence in wrong_sentences(change.path, change.new)
+        when not old_sentences[sentence]
+        give sentence
+    }
+    const old_names = wrong_names(change.path, change.old)
+    for name in wrong_names(change.path, change.new)
+        when not old_names[name]
+        when not is_older_name(root, name)
+    do
+        table.insert(found, name)
+    end
+    return found
+end
+
+--- What's wrong with the sentence or name `text` in the file at `path`
+const function problem(path: string, text: string): string
+    return `{fs.path.child(path) or path}: [{RULE}] "{text}"`
+end
+
+const ADVICE = `Tables don't have fields in Luwu. A table has properties, which are made of a key and a value. Only classes, objects, and traits have fields. Say "property", "key", or "value". If the text is about a class, an object, or a trait, name it. If the words are right as they stand, put "// allow({RULE}): <why>" above them ("--" in Luwu, "<!-- -->" in Markdown).`
+
+--- Why `change` is refused, or nil
+export function refusal(change: copies.Change): string?
+    const found = added(change)
+    return nil if #found == 0
+
+    const problems = { for _, text in found give problem(change.path, text) }
+    return `{table.concat(problems, "\n")}\n{ADVICE}`
+end
+
+--- What an agent has to hear after a command made `change`. The stop hook gets a note of each problem.
+export function added_by_command(change: copies.Change, agent: pending.Agent): string?
+    const notes: { pending.Written } = {
+        for _, text in added(change)
+        give {
+            path = change.path,
+            rule = RULE,
+            text = text,
+        }
+    }
+    pending.add(agent, notes)
+    return refusal(change)
+end
+
+--- What's wrong when the file at `path` still has the noted `text`, or nil
+export function remaining(path: string, text: string): string?
+    const content = fs.file.try_read(path) or return nil
+    const is_there = wrong_sentences(path, content)[text] or wrong_names(path, content)[text]
+    return if is_there then `{problem(path, text)} {ADVICE}` else nil
+end
