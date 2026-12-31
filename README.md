@@ -26,6 +26,7 @@ You need a seal built with Luwu, `rg`, `git`, and GNU `find`. The hooks have onl
     "PostToolUseFailure": [
       { "matcher": "Bash", "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh post-bash" }] }
     ],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh prompt", "timeout": 5 }] }],
     "Stop": [{ "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh stop" }] }],
     "SubagentStop": [{ "hooks": [{ "type": "command", "command": "<clone>/hooks/hook.sh stop" }] }]
   }
@@ -83,6 +84,15 @@ right under `/tmp`. Files that a background command makes after it started aren'
 - The hooks never delete a file themselves.
 
 Set `temp` in `config.luwon` when the folder isn't `/tmp`.
+
+### A script of your own for prompts
+
+`hook.sh prompt` runs the script that `prompt_script` names in `config.luwon`, each time the user sends a prompt. The script gets the path
+of a file with the input Claude Code gave the hook. Anything it prints is added to the prompt for Claude to read, such as a note that the
+prompt was dictated.
+
+The hook never blocks a prompt. When the script fails, takes longer than three seconds, or doesn't exist, nothing is added.
+Without the setting, the hook does nothing.
 
 ### People's wording
 

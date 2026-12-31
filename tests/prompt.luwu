@@ -1,0 +1,47 @@
+--- Tests for `hook.sh prompt`, which runs the user's own script on each prompt
+-- allow-file(ascii): paths, not prose
+const fs = require("@std/fs")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const scratch_home = require("./scratch_home")
+
+const HERE = fs.path.cwd()
+const HOME = `{config.HOME}/.cache/prompt-tests-{math.random(1, 1e9)}`
+const SETUP = scratch_home.setup(HOME)
+const SCRIPT = `{HOME}/script.luwu`
+
+--- What the hook adds to a prompt. It has to let every prompt through and say nothing on stderr.
+const function added(script: string?): string
+    if script then
+        fs.writefile(SCRIPT, script)
+    end
+    const ran = process.shell(`{SETUP}; echo '\{"prompt":"paint the shed"\}' | {HERE}/hooks/hook.sh prompt`)
+    assert(ran.ok, `the hook stopped a prompt: {ran.stderr}`)
+    assert(ran.stderr == "", `the hook wrote to stderr: {ran.stderr}`)
+    return ran.stdout
+end
+
+const function expect(got: string, wanted: string, what: string)
+    assert(got == wanted, `{what}: {got}`)
+end
+
+const ECHO = [==[print((require("@std/fs").readfile(require("@std/env").args[1]):gsub("%s+$", "")))]==]
+
+expect(added(ECHO), "", "a script ran without the setting")
+
+fs.writefile(
+    `{HOME}/config.luwon`,
+    `return \{\n    seal = "{scratch_home.SEAL}",\n    prompt_script = "~/script.luwu",\n\}\n`
+)
+expect(added(ECHO), `\{"prompt":"paint the shed"\}`, "the script's output didn't come through")
+expect(added(`print("half a note")\nerror("broken")`), "", "a failed script added something")
+
+const started = os.clock()
+expect(added(`print("slow")\nwhile true do end`), "", "a slow script added something")
+assert(os.clock() - started < 5, "a slow script held up the prompt")
+
+fs.removefile(SCRIPT)
+expect(added(), "", "a missing script added something")
+
+fs.removetree(HOME)
+return nil

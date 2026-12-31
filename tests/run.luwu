@@ -2,5 +2,6 @@
 require("./leftovers")
 require("./origins")
 require("./pipeline")
+require("./prompt")
 require("./wording")
 print("ok: hooks")
