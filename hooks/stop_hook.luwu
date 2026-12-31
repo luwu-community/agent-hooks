@@ -7,6 +7,7 @@ const fs = require("@std/fs")
 const json = require("@std/serde/json")
 const process = require("@std/process")
 const output = require("@std/io/output")
+const leftovers = require("./leftovers")
 const extract = require("@checks/prose/extract")
 const pending = require("./pending")
 const code_lint = require("@checks/code/code_lint")
@@ -27,6 +28,7 @@ const MAX_ROUNDS = 3
 type Input = {
     session_id: string?,
     agent_id: string?,
+    transcript_path: string?,
     stop_hook_active: boolean?,
 }
 
@@ -166,13 +168,16 @@ const function report(input: Input): { Found }
     return found
 end
 
--- the reminder is given once and nothing checks whether the agent followed it
-const _, reminder = pcall(function()
-    return pipeline.reminder(json.decode(fs.readfile(env.args[1])) :: Input)
-end)
-const has_reminder = type(reminder) == "string"
-if has_reminder then
-    output.ewriteln(tostring(reminder))
+-- one reminder doesn't hold the agent back again, because nothing checks whether the agent followed it
+local has_reminder = false
+for _, remind in { pipeline.reminder, leftovers.reminder } do
+    const _, reminder = pcall(function()
+        return remind(json.decode(fs.readfile(env.args[1])) :: Input)
+    end)
+    if type(reminder) == "string" then
+        output.ewriteln(reminder)
+        has_reminder = true
+    end
 end
 
 const ok, found = pcall(function()

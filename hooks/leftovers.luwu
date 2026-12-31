@@ -1,0 +1,190 @@
+--[=[
+    Finds the temporary files a session leaves behind. `/tmp` is kept in memory on many computers, and every program on the
+    computer shares it. Old builds fill it up, and then the tests and builds of other sessions fail. The agent hears about the files
+    it made when it finishes. Nothing here deletes a file.
+]=]
+-- allow-file(ascii): paths and command output, not prose
+const fs = require("@std/fs")
+const process = require("@std/process")
+const str = require("@std/str")
+const datetime = require("@std/time/datetime")
+const pending = require("./pending")
+const settings = require("./settings")
+
+const Json = serialization.Json
+
+const TEMP = settings.TEMP
+--- How many megabytes a session can leave before it hears about them, and how many more before it hears again
+const LIMIT_MB = 300
+--- How many seconds pass before a session hears again about files it kept
+const REPEAT_AFTER = 6 * 60 * 60
+--- The most files and folders listed
+const MAX_LISTED = 8
+
+--- The hook input fields that say which agent is running and where its transcript is
+export type Agent = pending.Agent & { transcript_path: string? }
+
+type Leftover = {
+    path: string,
+    megabytes: number,
+}
+
+--- What a session last heard about its files
+class Told implements Json
+    megabytes: number
+    --- when it heard, in seconds since 1970
+    at: number
+end
+
+--- The file listing what the commands of a session made in `/tmp`, one path per line. Its subagents share the list.
+const function made_file(agent: Agent): string
+    return `{pending.STATE}/temp-made-{agent.session_id or "unknown"}.txt`
+end
+
+const function told_file(agent: Agent): string
+    return `{pending.STATE}/temp-told-{agent.session_id or "unknown"}.json`
+end
+
+const function call_file(call: string): string
+    return `{pending.STATE}/temp-call-{call}.txt`
+end
+
+--- The names of the files and folders right under `/tmp`
+const function names_in_temp(): { string }
+    return {
+        for _, path in fs.listdir(TEMP)
+        when const name = fs.path.child(path)
+        give name
+    }
+end
+
+--- Records what `/tmp` holds before `command` runs. `call` names this run of it.
+export function before(command: string, call: string)
+    return if not command:contains(TEMP) and not command:contains("mktemp")
+
+    fs.dir.ensure(pending.STATE, true)
+    fs.writefile(call_file(call), table.concat(names_in_temp(), "\n"))
+end
+
+--- Notes what `command` made right under `/tmp`
+export function after(agent: Agent, command: string, call: string)
+    const saved = fs.file.try_read(call_file(call)) or return;
+    fs.removefile(call_file(call))
+
+    const old = {
+        for _, name in str.splitlines(saved)
+        give [name] = true
+    }
+    -- another session can make a folder while this command runs, and then the command doesn't name it
+    const makes_unnamed = command:contains("mktemp")
+    const made = {
+        for _, name in names_in_temp()
+        when not old[name]
+        when command:contains(name) or (makes_unnamed and name:startswith("tmp."))
+        give `{TEMP}/{name}\n`
+    }
+    return if #made == 0
+
+    const earlier = fs.file.try_read(made_file(agent)) or ""
+    fs.writefile(made_file(agent), earlier .. table.concat(made))
+end
+
+--- The scratch folder that Claude Code gave the session, as its transcript says
+const function scratch_folder(agent: Agent): string?
+    const transcript = agent.transcript_path or return nil
+    const found = process.run({
+        program = "rg",
+        args = {
+            "--only-matching",
+            "--no-filename",
+            "--no-line-number",
+            "--replace=$1",
+            [["type":"environment".*?Scratchpad directory: (/[^ "\\]+)]],
+            transcript,
+        },
+    })
+    -- a resumed session can get another folder
+    const folders = str.splitlines(found.stdout)
+    const folder = folders[#folders]
+    return if folder and folder:startswith(`{TEMP}/`) then folder else nil
+end
+
+--- What the session of `agent` made in `/tmp` and hasn't deleted, the largest first
+const function leftovers(agent: Agent): { Leftover }
+    const paths: { [string]: true? } = {
+        for _, path in str.splitlines(fs.file.try_read(made_file(agent)) or "")
+        when path ~= ""
+        give [path] = true
+    }
+    if const scratch = scratch_folder(agent) when fs.path.exists(scratch) then
+        for _, path in fs.listdir(scratch) do
+            paths[path] = true
+        end
+    end
+    -- in kilobytes, because `-m` counts a tiny file as a whole megabyte
+    const args = { "-xsk", "--" }
+    for made in paths when fs.path.exists(made) do
+        table.insert(args, made)
+    end
+    return {} if #args == 2
+
+    const sizes = process.run({
+        program = "du",
+        args = args,
+    })
+    const found = {
+        for _, line in str.splitlines(sizes.stdout) do
+            const size, path = line:match("^(%d+)%s+(.+)$")
+            const megabytes = (tonumber(size) or 0) / 1024
+            continue if not path or megabytes == 0
+
+            give .{ path, megabytes }
+    }
+    table.sort(found, function(a: Leftover, b: Leftover)
+        return a.megabytes > b.megabytes
+    end)
+    return found
+end
+
+--- Whether the session already heard about these `megabytes`
+const function already_told(agent: Agent, megabytes: number, now: number): boolean
+    const saved = fs.file.try_read(told_file(agent)) or return false
+    const told = Told:Json:decode(saved)
+    return megabytes < told.megabytes + LIMIT_MB and now < told.at + REPEAT_AFTER
+end
+
+--- The reminder to delete temporary files, or nil when there are few or the session heard about them already
+export function reminder(agent: Agent): string?
+    -- the scratch folder belongs to the whole session, and a subagent can't know what the others still need
+    return nil if agent.agent_id
+
+    const found = leftovers(agent)
+    local total = 0
+    for _, leftover in found do
+        total += leftover.megabytes
+    end
+    if total < LIMIT_MB then
+        fs.file.try_remove(told_file(agent))
+        return nil
+    end
+
+    const now = datetime.now().unix_timestamp
+    return nil if already_told(agent, total, now)
+
+    const told = Told {
+        megabytes = total,
+        at = now,
+    }
+    fs.dir.ensure(pending.STATE, true)
+    fs.writefile(told_file(agent), Json.encode(told))
+
+    const lines = {
+        for index, leftover in found
+        when index <= MAX_LISTED
+        give `- {math.round(leftover.megabytes)} MB  {leftover.path}`
+    }
+    return `Reminder: this session has {math.round(total)} MB of temporary files in {TEMP}, which every session shares:\n{table.concat(lines, "\n")}\n`
+        .. "Delete the builds, binaries, and test output you're done with. Move what the user may want to a folder on disk. "
+        .. "Remove a git worktree with `git worktree remove`, after checking it for uncommitted changes. Only delete what you made. "
+        .. "Keep what a running job or your next step needs, and finish."
+end

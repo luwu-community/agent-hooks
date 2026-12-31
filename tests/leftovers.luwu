@@ -1,0 +1,86 @@
+--[=[
+    Tests for the reminder about temporary files. They run the real hooks with a scratch folder as `/tmp`, on disk because
+    the files have to take up real space.
+]=]
+-- allow-file(ascii): paths, not prose
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const scratch_home = require("./scratch_home")
+
+const HERE = fs.path.cwd()
+const HOME = `{config.HOME}/.cache/leftover-tests-{math.random(1, 1e9)}`
+const SETUP = scratch_home.setup(HOME)
+const TEMP = `{HOME}/temp`
+const SCRATCH = `{TEMP}/claude/s/1/scratchpad`
+const TRANSCRIPT = `{HOME}/transcript.jsonl`
+
+const function hear(hook: string, command: string, agent_id: string?): string
+    const file = `{HOME}/input.json`
+    fs.writefile(file, json.encode({
+        session_id = "leftovers",
+        agent_id = agent_id,
+        transcript_path = TRANSCRIPT,
+        tool_use_id = "call",
+        cwd = HOME,
+        tool_input = .{ command },
+    }))
+    const ran = process.shell(`{SETUP}; {scratch_home.SEAL} {HERE}/hooks/{hook} {file}`)
+    return if ran.ok then "" else ran.stderr
+end
+
+--- Runs `command` between the Bash hooks. `effect` is what really runs, when that's something else.
+const function run(command: string, effect: string?)
+    assert(hear("bash_hook.luwu pre", command) == "", "a command was stopped before it ran")
+    const ran = process.shell(`set -e; {effect or command}`)
+    assert(ran.ok, `{command} failed: {ran.stderr}`)
+    assert(hear("bash_hook.luwu post", command) == "", "an agent was interrupted about temporary files")
+end
+
+const function finish(agent_id: string?): string
+    return hear("stop_hook.luwu", "", agent_id)
+end
+
+const function expect_none(text: string, what: string)
+    assert(text == "", `{what}: {text}`)
+end
+
+fs.dir.ensure(SCRATCH, true)
+fs.writefile(`{HOME}/config.luwon`, `return \{ repositories = "{HOME}/Repositories", seal = "{scratch_home.SEAL}", temp = "{TEMP}" \}\n`)
+-- the second line quotes another session's folder, as a command's output can
+fs.writefile(
+    TRANSCRIPT,
+    `\{"attachment":\{"type":"environment","snapshot":"x\\n - Scratchpad directory: {SCRATCH} \\u2014 always use it"\}\}\n`
+        .. `\{"type":"user","text":"Scratchpad directory: {TEMP}/other-session is theirs"\}\n`
+)
+
+expect_none(finish(), "an empty scratch folder was reported")
+run(`fallocate -l 100M {SCRATCH}/small`)
+expect_none(finish(), "a small scratch folder was reported")
+
+run(`for n in $(seq 400); do echo x > {SCRATCH}/tiny$n; done`)
+expect_none(finish(), "tiny files were counted as a megabyte each")
+
+run(`mkdir {TEMP}/build; fallocate -l 250M {TEMP}/build/old`)
+expect_none(finish("sub"), "a subagent was reminded")
+const said = finish()
+for _, mention in { `MB  {TEMP}/build\n`, `MB  {SCRATCH}/small\n` } do
+    assert(said:contains(mention), `expected {mention} in: {said}`)
+end
+expect_none(finish(), "a reminder was repeated right away")
+
+run("ls", `mkdir {TEMP}/other-session; fallocate -l 900M {TEMP}/other-session/theirs`)
+run(`ls {TEMP}`, `mkdir {TEMP}/third-session; fallocate -l 900M {TEMP}/third-session/theirs`)
+expect_none(finish(), "another session's files were reported")
+
+run(`d=$(mktemp -d -p {TEMP}); fallocate -l 400M $d/more`)
+assert(finish():contains(`MB  {TEMP}/tmp.`), "growth wasn't reported")
+
+run(`rm -r {TEMP}/build {TEMP}/tmp.*`)
+expect_none(finish(), "deleted files were reported")
+run(`fallocate -l 350M {SCRATCH}/again`)
+assert(finish():contains(`MB  {SCRATCH}/again`), "files made after a cleanup weren't reported")
+
+fs.removetree(HOME)
+return nil

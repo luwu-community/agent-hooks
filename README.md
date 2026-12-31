@@ -70,6 +70,20 @@ Two checks in `hooks/pipeline.luwu` look at Luwu's git branches after a command 
 - **A rebuild should leave notes:** when an agent rebuilds `integration`, it gets one reminder with the branches whose new
   commits came in without a history entry or a change to the branch's file. Nothing is held back.
 
+### Temporary files
+
+Many computers keep `/tmp` in memory, and every session shares it. When it's full, other sessions' builds and tests fail.
+`hooks/leftovers.luwu` finds what a session left there: the contents of its scratch folder, and anything else its commands made
+right under `/tmp`. Files that a background command makes after it started aren't noticed.
+
+- When a session with 300 MB or more finishes, the stop hook lists the largest files and folders and asks the agent to delete
+  what it's done with.
+- The agent hears about the same files again after another 300 MB or six hours.
+- Subagents hear nothing. What they made is on the session's list.
+- The hooks never delete a file themselves.
+
+Set `temp` in `config.luwon` when the folder isn't `/tmp`.
+
 ### People's wording
 
 Git can't say whether a person or an agent wrote a sentence, because agents commit as the user. Claude Code's transcripts

@@ -16,5 +16,7 @@ const path_of = config.settings(vars.get("AGENT_HOOKS_CONFIG") or `{ROOT}/config
 export SEAL: string = path_of("seal", vars.get("AGENT_HOOKS_SEAL") or "seal")
 --- The folder with Claude Code's transcripts
 export TRANSCRIPTS: string = path_of("transcripts", `{vars.get("CLAUDE_CONFIG_DIR") or `{config.HOME}/.claude`}/projects`)
+--- The folder for temporary files, which every session shares
+export TEMP: string = path_of("temp", "/tmp")
 --- The folder for what can't be made again: who wrote which sentence
 export RECORDS: string = path_of("records", `{vars.get("XDG_DATA_HOME") or `{config.HOME}/.local/share`}/agent-hooks`)

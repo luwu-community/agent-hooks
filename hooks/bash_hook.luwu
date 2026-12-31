@@ -11,6 +11,7 @@ const process = require("@std/process")
 const config = require("@checks/shared/config")
 const extract = require("@checks/prose/extract")
 const pending = require("./pending")
+const leftovers = require("./leftovers")
 const native = require("@checks/prose/native")
 const cpp_lint = require("@checks/cpp/cpp_lint")
 const copies = require("@checks/copies/copies")
@@ -44,6 +45,7 @@ type Input = {
     cwd: string?,
     session_id: string?,
     agent_id: string?,
+    transcript_path: string?,
     tool_use_id: string?,
     tool_input: { command: string? }?,
 }
@@ -317,6 +319,17 @@ const function check_branches(mode: string, input: Input, command: string): { st
     return advice
 end
 
+--- Notes what `command` made in `/tmp`. The stop hook reads the notes.
+const function check_temporary_files(mode: string, input: Input, command: string): { string }
+    const call = input.tool_use_id or "unknown"
+    if mode == "pre" then
+        leftovers.before(command, call)
+    else
+        leftovers.after(input, command, call)
+    end
+    return {}
+end
+
 --- Checks the files that `command` wrote. Gives the advice to show the agent right away.
 const function check_files(mode: string, input: Input, command: string): { string }?
     return nil if not writes.can_write(command)
@@ -352,8 +365,8 @@ const function run(mode: string, input: Input): { string }
     const command = (if input.tool_input then input.tool_input.command else nil)
         or return {}
     return {
-        for _, check in { check_branches, check_files } do
-            -- a check that fails leaves the other one in place
+        for _, check in { check_branches, check_temporary_files, check_files } do
+            -- a check that fails leaves the others in place
             const ran, advice = pcall(check, mode, input, command)
             continue if not ran or type(advice) ~= "table" or #advice == 0
 

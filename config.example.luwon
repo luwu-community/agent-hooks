@@ -7,6 +7,9 @@ return {
     -- Claude Code's transcripts, which say who wrote each sentence
     transcripts = "~/.claude/projects",
 
+    -- the folder for temporary files that the stop hook checks
+    temp = "/tmp",
+
     -- the saved record of who wrote each sentence, which can't be made again
     records = "~/.local/share/agent-hooks",
 }
