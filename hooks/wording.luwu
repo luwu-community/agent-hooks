@@ -21,6 +21,7 @@ const projects = require("@checks/copies/projects")
 const rfcs = require("./rfcs")
 const sentences = require("@checks/prose/sentences")
 const settings = require("./settings")
+const terms = require("./terms")
 
 const Luwon = serialization.Luwon
 
@@ -469,6 +470,17 @@ const function keys_of(found: { Run }): { Key }
     return { for _, run in found give run.key }
 end
 
+--- Whether `change` only corrects the word "field" to "property" in `run`, a sentence about a table in Luwu
+const function corrects_field(change: Change, run: Run): boolean
+    return false if not terms.is_watched(change.path) or not terms.misuses_field(run.sentence)
+
+    const corrected = terms.with_property(run.key)
+    for _, new in runs(change.path, change.new) when terms.with_property(new.key) == corrected do
+        return new.key ~= run.key
+    end
+    return false
+end
+
 --- The comments a person wrote that `change` rewords, and why each one counts as theirs
 const function lost_comments(place: Place, change: Change, removed: { Run }): Reasons
     const reworded = comments.reworded(change.old, change.new, removed)
@@ -483,6 +495,9 @@ const function lost_comments(place: Place, change: Change, removed: { Run }): Re
         if author is "User" | "Chosen" then
             reasons[run.key] = SAYS[author]
         elseif reason and not (reason == "Personal" and author == "Agent") then
+            -- Luwu says "table property" where upstream says "table field"
+            continue if reason == "Credited" and corrects_field(change, run)
+
             reasons[run.key] = COMMENT_SAYS[reason]
         end
     end

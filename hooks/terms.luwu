@@ -41,7 +41,7 @@ const function may_add_field(change: copies.Change): boolean
 end
 
 --- Whether `sentence` says "table field", or calls a table's property a field in another way the linter knows
-const function misuses_field(sentence: string): boolean
+export function misuses_field(sentence: string): boolean
     const words = sentences.lowercase_words(sentence)
     for index, word in words when word is "field" | "fields" do
         return true if words[index - 1] is "table" | "tables" | "table's"
@@ -50,6 +50,18 @@ const function misuses_field(sentence: string): boolean
         return rule.breaks(sentence)
     end
     return false
+end
+
+--- The lowercase words of `text` after "field" is replaced by "property"
+export function with_property(text: string): string
+    const words = {
+        for _, word in text:split(" ")
+        give match word
+            case is "field" then "property"
+            case is "fields" then "properties"
+            else word
+    }
+    return table.concat(words, " ")
 end
 
 --- Whether an `allow` comment is on one of the lines from `first` to `last`, or on the line above
@@ -132,7 +144,7 @@ const function problem(path: string, text: string): string
     return `{fs.path.child(path) or path}: [{RULE}] "{text}"`
 end
 
-const ADVICE = `Tables don't have fields in Luwu. A table has properties, which are made of a key and a value. Only classes, objects, and traits have fields. Say "property", "key", or "value". If the text is about a class, an object, or a trait, name it. If the words are right as they stand, put "// allow({RULE}): <why>" above them ("--" in Luwu, "<!-- -->" in Markdown).`
+const ADVICE = `Tables don't have fields in Luwu. A table has properties, which are made of a key and a value. Only classes, objects, and traits have fields. Say "property", "key", or "value". If the text is about a class, an object, or a trait, name it. Luwu changed this from Luau on purpose, so upstream's wording gets changed too. If the words are right as they stand, put "// allow({RULE}): <why>" above them ("--" in Luwu, "<!-- -->" in Markdown).`
 
 --- Why `change` is refused, or nil
 export function refusal(change: copies.Change): string?

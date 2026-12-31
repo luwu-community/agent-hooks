@@ -61,7 +61,7 @@ C++ and size rules only look at what the agent changed. Older problems and moved
 
 ### "Table field" in Luwu
 
-A table in Luwu has properties, which are made of a key and a value. Only classes, objects, and traits have fields. In Luwu's checkout
+A table in Luwu has properties, which are made of a key and a value. Luau calls them fields, and Luwu changed that on purpose. Only classes, objects, and traits have fields. In Luwu's checkout
 and its worktrees, `hooks/terms.luwu` blocks text that calls a table's property a field:
 
 - An `Edit` or `Write` that adds "table field" to a comment, a doc, or an error message is refused. So is one that adds a name such
@@ -69,7 +69,8 @@ and its worktrees, `hooks/terms.luwu` blocks text that calls a table's property 
 - After a command that did the same, the agent hears about it right away. The stop hook holds the agent back until the text is fixed.
 
 Text that was already there passes, and so do quoted phrases, `CLAUDE.md` files, and vendored code. An `allow(table-field): <why>`
-comment above the text lets it through.
+comment above the text lets it through. Upstream's wording is no reason for one: text ported from Luau changes too. Upstream's
+comments are otherwise protected, but an agent can correct "field" to "property" in one that's about a table.
 
 ### Luwu branches and their pipeline files
 

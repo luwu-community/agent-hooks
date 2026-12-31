@@ -250,7 +250,9 @@ const TAGGED = "sam: this one stays slow on purpose for now"
 const PERSONAL = "I chose to raise here because nil hides mistakes."
 const PLAIN = "Gives the number of keys in the table."
 const LUWU_NOTE = "Luwu: upstream counts the nil keys here too."
-fs.writefile(CODE, `// {UPSTREAM}\nvoid resize(Table* t);\n`)
+const FIELD = "Reads each table field in the order they were written."
+const CREDITED = `// {UPSTREAM}\nvoid resize(Table* t);\n// {FIELD}\nvoid read(Table* t);\n`
+fs.writefile(CODE, CREDITED)
 --- Commits everything in the Luwu checkout as `name`
 const function commit(name: string)
     const who = `-c user.name={name} -c user.email={name}@example.com`
@@ -263,7 +265,7 @@ commit("sam")
 const function documented(comment: string, name: string): string
     return `// {comment}\nvoid {name}(Table* t);\n`
 end
-const COMMENTED = documented(UPSTREAM, "resize")
+const COMMENTED = CREDITED
     .. documented(TAGGED, "slow")
     .. documented(PERSONAL, "raise")
     .. documented(PLAIN, "count")
@@ -271,6 +273,8 @@ const COMMENTED = documented(UPSTREAM, "resize")
 fs.writefile(CODE, COMMENTED)
 commit("dev")
 expect(edit_file(CODE, UPSTREAM, "Makes the array part bigger."), "git credits it to someone else", "add a separate comment")
+expect_none(edit_file(CODE, FIELD, "Reads each table property in the order they were written."), "upstream's \"table field\" couldn't be corrected")
+expect(edit_file(CODE, FIELD, "Reads each table property in any order."), "git credits it to someone else")
 expect(edit_file(CODE, TAGGED, "sam: slow, on purpose"), "a person's name is on the comment")
 expect(edit_file(CODE, PERSONAL, "Raises, because nil hides mistakes."), "in the first person")
 expect_none(edit_file(CODE, PLAIN, "How many keys the table has."), "a plain comment couldn't be reworded")

@@ -63,11 +63,11 @@ for _, text in {
     "// Don't write \"table field\" here.",
     "int metatableField = 0;",
     "int used = TableField;",
-    "// allow(table-field): upstream's test has this name\nint tableFieldCount = 0;",
+    "// allow(table-field): the network format has this name\nint tableFieldCount = 0;",
 } do
     expect_none(write(NEW, `{text}\n`), text)
 end
-expect_none(write(DOC, "<!-- allow(table-field): quotes upstream -->\nYou can set a table field to nil.\n"), "an accepted doc")
+expect_none(write(DOC, "<!-- allow(table-field): names another language's API -->\nYou can set a table field to nil.\n"), "an accepted doc")
 expect_none(write(PARSER, `{OLD}int added = 2;\n`), "text that was there before")
 expect_none(write(`{LUWU}/extern/new.cpp`, "// Checks each table field.\n"), "vendored code")
 expect_none(write(`{HOME}/Repositories/other/new.md`, "You can set a table field to nil.\n"), "another project")
@@ -95,7 +95,7 @@ expect_blocked(finish(), "an agent that left the text in")
 expect_blocked(written_by_command("// Checks every table field.\n"), "a second command")
 fs.writefile(NEW, "// Checks every table property.\n")
 expect_none(finish(), "an agent that fixed the text")
-expect_none(written_by_command("// allow(table-field): quotes upstream\n// Checks all table fields.\n"), "an accepted comment")
+expect_none(written_by_command("// allow(table-field): names another language's API\n// Checks all table fields.\n"), "an accepted comment")
 expect_none(finish(), "an agent whose comment was accepted")
 
 fs.removetree(HOME)
