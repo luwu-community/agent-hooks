@@ -1,0 +1,83 @@
+--[=[
+    Refuses to install a program with a language's package manager when the system's package manager has it. On Arch the
+    system's package manager is pacman, and yay or paru for the AUR.
+]=]
+-- allow-file(ascii): command names and patterns, not prose
+-- allow-file(one-field-per-line): the tables are lists of commands
+const process = require("@std/process")
+const shell = require("./shell")
+
+--- A way to install a program for the whole user or system
+type Installer = {
+    --- the words that come first
+    verbs: { string },
+    --- options of which one has to be there, or nil when none does
+    needs: { string }?,
+    --- what the system calls a package with the name `%s`
+    names: { string },
+}
+
+const INSTALLERS: { [string]: Installer? } = {
+    cargo = { verbs = { "install", "binstall" }, names = { "%s" } },
+    npm = { verbs = { "install", "i", "add" }, needs = { "-g", "--global" }, names = { "%s", "nodejs-%s" } },
+    pnpm = { verbs = { "install", "i", "add" }, needs = { "-g", "--global" }, names = { "%s", "nodejs-%s" } },
+    pip = { verbs = { "install" }, needs = { "--user", "--break-system-packages" }, names = { "python-%s", "%s" } },
+    pip3 = { verbs = { "install" }, needs = { "--user", "--break-system-packages" }, names = { "python-%s", "%s" } },
+    pipx = { verbs = { "install" }, names = { "%s", "python-%s" } },
+    brew = { verbs = { "install" }, names = { "%s" } },
+}
+
+--- A comment in the command that lets the install through
+const ALLOW = "allow%(other%-installer%):%s*%S"
+
+--- Whether `list` holds one of `words`
+const function holds_any(list: { string }, words: { string }): boolean
+    for _, word in words when table.find(list, word) do
+        return true
+    end
+    return false
+end
+
+--- The names of the packages that `program` installs for the user or the system, or nothing when it does something else
+export function installed_by(program: shell.Program): { string }
+    const installer = INSTALLERS[program.name] or return {}
+    const arguments = program.arguments
+    const installs = #arguments > 0 and table.find(installer.verbs, arguments[1]) ~= nil
+    return {} if not installs
+
+    const is_local = holds_any(arguments, { "--path", "--git", "-e", "-r" })
+    const is_wide = installer.needs == nil or holds_any(arguments, installer.needs or {})
+    return {} if is_local or not is_wide
+
+    return {
+        for index, argument in arguments
+        -- a path, a URL, and an option's value don't name a package
+        when index > 1 and argument:find("^@?[%w][%w_%-%.]*[@=]*[%w%.]*$") ~= nil
+        give (argument:gsub("(.)[@=].*$", "%1"))
+    }
+end
+
+--- The system's package called `name`, or nil. This asks the AUR over the network when yay or paru is installed.
+const function system_package(name: string, patterns: { string }): string?
+    for _, pattern in patterns do
+        const package = pattern:format(name:lowercase())
+        const script = `for p in yay paru pacman; do command -v $p >/dev/null || continue; timeout 5 $p -Si -- '{package}' >/dev/null 2>&1; exit; done; exit 1`
+        return package if process.shell(script).ok
+    end
+    return nil
+end
+
+--- What to tell an agent whose `command` installs something the system's package manager has, or nil
+export function refusal(command: string): string?
+    return nil if command:find(ALLOW)
+
+    for _, program in shell.programs(command) do
+        const installer = INSTALLERS[program.name] or continue
+        for _, name in installed_by(program) when const package = system_package(name, installer.names) do
+            return `Blocked, and nothing in this command ran: the system's package manager has \`{package}\`, so don't install it with `
+                .. `\`{program.name}\`. Install it with \`pacman\`, or with \`yay\` when it's in the AUR. If that needs a password, give the user `
+                .. "the command and say what it's for. When the user asked for this installer, add a `# allow(other-installer): <why>` comment."
+        end
+    end
+    return nil
+end

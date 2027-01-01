@@ -18,6 +18,10 @@ export SEAL: string = path_of("seal", vars.get("AGENT_HOOKS_SEAL") or "seal")
 export TRANSCRIPTS: string = path_of("transcripts", `{vars.get("CLAUDE_CONFIG_DIR") or `{config.HOME}/.claude`}/projects`)
 --- The folder for temporary files, which every session shares
 export TEMP: string = path_of("temp", "/tmp")
+--- Where the user runs commands by hand, such as `Termux over SSH`. Empty when `config.luwon` doesn't say.
+export TERMINAL: string = path_of("terminal", "")
+--- What the user runs instead of `python` and `pip`, as text for an agent. Empty when they're allowed.
+export PYTHON_INSTEAD: string = path_of("python_instead", "")
 --- The folder where Linux lists the computer's monitors
 export SCREENS: string = path_of("screens", "/sys/class/drm")
 --- The folder for what can't be made again: who wrote which sentence

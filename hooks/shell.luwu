@@ -3,6 +3,7 @@
     expands nothing.
 ]=]
 -- allow-file(ascii): shell syntax, not prose
+-- allow-file(one-field-per-line): the tables are lists of program names
 
 --- One command of a shell script
 export class Command
@@ -186,4 +187,89 @@ end
 --- The commands in `text`. Substitutions and subshells count too.
 export function commands(text: string): { Command }
     return Reader(text):all()
+end
+
+--- Programs that run the command in their arguments
+const RUNS_ARGUMENTS: { [string]: true? } = {
+    timeout = true, nohup = true, nice = true, ionice = true, time = true, env = true, command = true, exec = true, xargs = true,
+    setsid = true, stdbuf = true, builtin = true, find = true, watch = true, unbuffer = true, ["systemd-run"] = true,
+    ["systemd-inhibit"] = true,
+}
+
+--- Programs that run the text after their `-c`
+const SHELLS: { [string]: true? } = { sh = true, bash = true, zsh = true, dash = true, fish = true, script = true }
+
+--- Words of the shell's syntax that a command can follow
+const KEYWORDS: { [string]: true? } = {
+    ["if"] = true, ["then"] = true, ["elif"] = true, ["else"] = true, ["while"] = true, ["until"] = true, ["do"] = true,
+    ["!"] = true, ["{"] = true,
+}
+
+--- How many shells inside shells are read
+const DEEPEST = 4
+
+--- Where the program is in `words`. Variables and the shell's keywords can come before it.
+const function program_index(words: { string }): number
+    local index = 1
+    while index < #words and (KEYWORDS[words[index]] or words[index]:find("^[%a_][%w_]*=")) do
+        index += 1
+    end
+    return index
+end
+
+--- The shell text that the program `name` runs. It comes from an argument or a heredoc.
+const function inner_script(name: string, arguments: { string }, input: string): string?
+    return table.concat(arguments, " ") if name == "eval"
+    return nil if not SHELLS[name]
+
+    for index, argument in arguments when argument:find("^%-%a*c$") do
+        return arguments[index + 1]
+    end
+    return input
+end
+
+--- A program that a command runs
+export type Program = {
+    name: string,
+    arguments: { string },
+    --- the program and its arguments as one line
+    text: string,
+}
+
+--- Adds the programs in `text` to `found`, the ones that other programs run included
+final function collect(text: string, depth: number, found: { Program })
+    return if depth > DEEPEST
+
+    for _, command in commands(text) do
+        collect_from(command, depth, found)
+    end
+end
+
+--- Adds the programs that `command` runs to `found`
+final function collect_from(command: Command, depth: number, found: { Program })
+    const words = command.words
+    const first = program_index(words)
+    const program = words[first]:match("[^/]*$") or ""
+    -- `command -v sudo` only looks the program up
+    const looks_up = program == "command" and words[first + 1] is "-v" | "-V"
+    const last = if RUNS_ARGUMENTS[program] and not looks_up then #words else first
+    for index = first, last do
+        const name = words[index]:match("[^/]*$") or ""
+        const arguments = table.move(words, index + 1, #words, 1, {}) -- copies the words after the program
+        table.insert(found, {
+            name = name,
+            arguments = arguments,
+            text = table.concat(words, " ", index),
+        })
+        if const script = inner_script(name, arguments, command.input) then
+            collect(script, depth + 1, found)
+        end
+    end
+end
+
+--- Every program that the shell text `text` runs. Wrappers such as `timeout` are looked into.
+export function programs(text: string): { Program }
+    const found: { Program } = {}
+    collect(text, 1, found)
+    return found
 end

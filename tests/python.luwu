@@ -1,0 +1,61 @@
+--- Tests which commands count as running Python or pip, and that the real hook refuses them only with the setting
+-- allow-file(ascii): shell commands, not prose
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const python = require("@hooks/python")
+const scratch_home = require("./scratch_home")
+
+const BANNED: { string } = {
+    "python3 -c 'print(1)'",
+    "python script.py",
+    "python3.13 -m venv .venv",
+    ".venv/bin/python -m pytest",
+    "cat x.json | python3 -m json.tool",
+    "python3 - <<'EOF'\nprint(1)\nEOF",
+    "timeout 5 python x.py",
+    "x=$(python3 -c 'print(1)')",
+    "pip install numpy",
+    "pip3 list",
+    "pipx run black",
+}
+const FINE: { string } = {
+    "uv run python script.py",
+    "uv run --with numpy python - <<'EOF'\nprint(1)\nEOF",
+    "uv pip install numpy",
+    "pgrep -a python",
+    "pacman -Qi python",
+    "command -v python3",
+    "rg 'python3 -c' notes.md",
+    "ls /usr/lib/python3.13",
+    "python-config --libs",
+}
+
+for _, command in BANNED do
+    assert(python.python_command(command), `this runs Python or pip: {command}`)
+end
+for _, command in FINE do
+    const found = python.python_command(command)
+    assert(found == nil, `this doesn't run Python or pip itself: {command}\nfound: {found}`)
+end
+
+const HOME = `{config.HOME}/.cache/python-tests-{math.random(1, 1e9)}`
+const SETUP = scratch_home.setup(HOME)
+fs.writefile(`{HOME}/input.json`, json.encode({
+    cwd = HOME,
+    tool_use_id = "test",
+    tool_input = { command = BANNED[1] },
+}))
+
+--- What the real hook says about a Python command when `config.luwon` has the line `line`
+const function said(line: string): string
+    fs.writefile(`{HOME}/config.luwon`, `return \{\n    seal = "{scratch_home.SEAL}",\n{line}\}\n`)
+    return process.shell(`{SETUP}; {fs.path.cwd()}/hooks/hook.sh pre-bash < {HOME}/input.json`).stderr
+end
+
+assert(said("") == "", "Python was refused without the setting")
+assert(said("    python_instead = \"`uv run`\",\n"):contains("Use `uv run`."), "Python wasn't refused")
+
+fs.removetree(HOME)
+return nil

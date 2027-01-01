@@ -1,0 +1,62 @@
+--- Tests that an install is refused when the system's package manager has the package, and only then
+-- allow-file(ascii): shell commands, not prose
+const fs = require("@std/fs")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const packages = require("@hooks/packages")
+const shell = require("@hooks/shell")
+
+--- The names of the packages that `command` installs, joined with a space
+const function installed(command: string): string
+    const names: { string } = {}
+    for _, program in shell.programs(command) do
+        const more = packages.installed_by(program)
+        table.move(more, 1, #more, #names + 1, names) -- appends this program's packages
+    end
+    return table.concat(names, " ")
+end
+
+const function expect(command: string, wanted: string)
+    const got = installed(command)
+    assert(got == wanted, `{command}: expected "{wanted}", got "{got}"`)
+end
+
+expect("cargo install ripgrep", "ripgrep")
+expect("cd /tmp && timeout 60 cargo install ripgrep@14.0 --locked", "ripgrep")
+expect("cargo install --path .", "")
+expect("cargo build --release", "")
+expect("npm install -g typescript prettier@3", "typescript prettier")
+expect("npm install typescript", "")
+expect("npm i -g @scope/tool", "")
+expect("pip install --break-system-packages numpy==2.1", "numpy")
+expect("pip install numpy", "")
+expect("pipx install black", "black")
+expect("echo cargo install ripgrep", "")
+
+-- a scratch `yay` that knows two packages and never asks the network
+const BIN = `{config.HOME}/.cache/packages-tests-{math.random(1, 1e9)}`
+fs.dir.ensure(BIN, true)
+fs.writefile(`{BIN}/yay`, "#!/bin/sh\n[ \"$3\" = ripgrep ] || [ \"$3\" = python-numpy ]\n")
+process.shell(`chmod +x {BIN}/yay`):unwrap()
+const script = `{BIN}/ask.luwu`
+fs.writefile(script, [[
+const packages = require("@hooks/packages")
+print(packages.refusal(require("@std/env").args[1]) or "fine")
+]])
+const aliases = fs.readfile(".luaurc")
+    :gsub("\"%.%./", `"{fs.path.parent(fs.path.cwd()) or ""}/`)
+    :gsub("\"%./", `"{fs.path.cwd()}/`)
+fs.writefile(`{BIN}/.luaurc`, aliases)
+
+--- What the check says about `command` when only the scratch package manager can answer
+const function said(command: string): string
+    return process.shell(`PATH={BIN}:$PATH {require("./scratch_home").SEAL} {script} '{command}'`):unwrap()
+end
+
+assert(said("cargo install ripgrep"):contains("`ripgrep`"), "a package the system has wasn't refused")
+assert(said("pip install --user numpy"):contains("`python-numpy`"), "a Python package the system has wasn't refused")
+assert(said("cargo install unheard-of-tool") == "fine", "a package the system doesn't have was refused")
+assert(said("cargo install ripgrep # allow(other-installer): the user wants a git build") == "fine", "the comment didn't let it through")
+
+fs.removetree(BIN)
+return nil

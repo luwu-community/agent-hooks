@@ -1,0 +1,30 @@
+--[=[
+    Refuses `python` and `pip` when `python_instead` in `config.luwon` names a replacement
+]=]
+-- allow-file(ascii): command names, not prose
+const settings = require("./settings")
+const shell = require("./shell")
+
+--- Whether `name` is Python, pip, or pipx. `python3.13` and `pip3` count too.
+const function is_python(name: string): boolean
+    return name == "pipx" or name:find("^python[%d%.]*$") ~= nil or name:find("^pip[%d%.]*$") ~= nil
+end
+
+--- The first Python or pip command in the shell text `text`, or nil. `uv run python` is uv's command and doesn't count.
+export function python_command(text: string): string?
+    for _, program in shell.programs(text) when is_python(program.name) do
+        return program.text
+    end
+    return nil
+end
+
+--- What to tell an agent whose `command` runs Python or pip itself, or nil
+export function refusal(command: string): string?
+    return nil if settings.PYTHON_INSTEAD == ""
+
+    const found = python_command(command) or return nil
+    const first_line = found:match("^[^\n]*") or found
+    const shown = if #first_line > 80 then `{first_line:sub(1, 80)}...` else first_line
+    return `Blocked, and nothing in this command ran: \`{shown}\`. \`python\` and \`pip\` are banned on this computer, `
+        .. `the ones in a virtual environment included. Use {settings.PYTHON_INSTEAD}.`
+end

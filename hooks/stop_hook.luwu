@@ -18,6 +18,7 @@ const copy_lint = require("@checks/copies/copy_lint")
 const cpp_growth = require("@checks/cpp/cpp_growth")
 const oversized = require("@checks/copies/oversized")
 const pipeline = require("./pipeline")
+const replies = require("./replies")
 const terms = require("./terms")
 const wording = require("./wording")
 
@@ -31,6 +32,7 @@ type Input = {
     agent_id: string?,
     transcript_path: string?,
     stop_hook_active: boolean?,
+    last_assistant_message: string?,
 }
 
 --- The paragraphs a file holds
@@ -172,9 +174,9 @@ const function report(input: Input): { Found }
     return found
 end
 
--- one reminder doesn't hold the agent back again, because nothing checks whether the agent followed it
+-- `replies` checks each new reply. The other reminders come once, because nothing checks whether the agent acted on one.
 local has_reminder = false
-for _, remind in { pipeline.reminder, leftovers.reminder } do
+for _, remind in { pipeline.reminder, leftovers.reminder, replies.correction } do
     const _, reminder = pcall(function()
         return remind(json.decode(fs.readfile(env.args[1])) :: Input)
     end)

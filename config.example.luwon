@@ -10,6 +10,12 @@ return {
     -- the folder for temporary files that the stop hook checks
     temp = "/tmp",
 
+    -- where you run commands by hand, when you can't use Claude Code's `!` prefix; agents that suggest the prefix are corrected
+    -- terminal = "Termux over SSH",
+
+    -- what to use instead of `python` and `pip`; agents that run either are refused and told this
+    -- python_instead = "`uv run` and `uv add`",
+
     -- the folder where Linux lists the monitors, which shows whether anyone can answer a password dialog
     screens = "/sys/class/drm",
 

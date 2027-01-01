@@ -48,25 +48,6 @@ const ASKS: { [string]: Patterns? } = {
 --- Arguments with which none of these programs ask
 const NEVER_ASKS: { [string]: true? } = { ["--user"] = true, ["--no-ask-password"] = true, ["--help"] = true, ["--version"] = true }
 
---- Programs that run the command in their arguments
-const RUNS_ARGUMENTS: { [string]: true? } = {
-    timeout = true, nohup = true, nice = true, ionice = true, time = true, env = true, command = true, exec = true, xargs = true,
-    setsid = true, stdbuf = true, builtin = true, find = true, watch = true, unbuffer = true, ["systemd-run"] = true,
-    ["systemd-inhibit"] = true,
-}
-
---- Programs that run the text after their `-c`
-const SHELLS: { [string]: true? } = { sh = true, bash = true, zsh = true, dash = true, fish = true, script = true }
-
---- Words of the shell's syntax that a command can follow
-const KEYWORDS: { [string]: true? } = {
-    ["if"] = true, ["then"] = true, ["elif"] = true, ["else"] = true, ["while"] = true, ["until"] = true, ["do"] = true,
-    ["!"] = true, ["{"] = true,
-}
-
---- How many shells inside shells are read
-const DEEPEST = 4
-
 --- Sudo's options that take the next argument as their value
 const SUDO_VALUE = "^%-%a*[ugphCDRTUrt]$"
 --- Sudo's options that make it fail instead of asking, or do nothing that needs a password
@@ -106,62 +87,12 @@ const function asks(name: string, arguments: Arguments): boolean
     return false
 end
 
---- Where the program is in `words`. Variables and the shell's keywords can come before it.
-const function program_index(words: { string }): number
-    local index = 1
-    while index < #words and (KEYWORDS[words[index]] or words[index]:find("^[%a_][%w_]*=")) do
-        index += 1
-    end
-    return index
-end
-
---- The shell text that the program `name` runs. It comes from an argument or a heredoc.
-const function inner_script(name: string, arguments: Arguments, input: string): string?
-    return table.concat(arguments, " ") if name == "eval"
-    return nil if not SHELLS[name]
-
-    for index, argument in arguments when argument:find("^%-%a*c$") do
-        return arguments[index + 1]
-    end
-    return input
-end
-
---- The part of `command` that may ask for a password, or nil
-const function asking_part(command: shell.Command, depth: number): string?
-    const words = command.words
-    const first = program_index(words)
-    const program = words[first]:match("[^/]*$") or ""
-    -- `command -v sudo` only looks the program up
-    const looks_up = program == "command" and words[first + 1] is "-v" | "-V"
-    const last = if RUNS_ARGUMENTS[program] and not looks_up then #words else first
-    for index = first, last do
-        const name = words[index]:match("[^/]*$") or ""
-        const arguments = table.move(words, index + 1, #words, 1, {}) -- copies the words after the program
-        if asks(name, arguments) then
-            return table.concat(words, " ", index)
-        end
-
-        const script = inner_script(name, arguments, command.input) or continue
-        if const found = asking(script, depth + 1) then
-            return found
-        end
-    end
-    return nil
-end
-
---- The command in `text` that may ask for a password, or nil
-final function asking(text: string, depth: number): string?
-    return nil if depth > DEEPEST
-
-    for _, command in shell.commands(text) when const found = asking_part(command, depth) do
-        return found
-    end
-    return nil
-end
-
 --- The command in the shell text `text` that may ask for a password, or nil
 export function asking_command(text: string): string?
-    return asking(text, 1)
+    for _, program in shell.programs(text) when asks(program.name, program.arguments) do
+        return program.text
+    end
+    return nil
 end
 
 --[=[
@@ -184,14 +115,40 @@ export function is_away(): boolean
     return found_any
 end
 
+--- Programs that install the system's packages
+const PACKAGE_MANAGERS: { [string]: true? } = {
+    pacman = true, yay = true, paru = true, makepkg = true, flatpak = true, apt = true, ["apt-get"] = true, dnf = true, zypper = true,
+}
+
+--- Whether the command `text` runs a package manager
+const function manages_packages(text: string): boolean
+    for name in text:gmatch("[%w%-]+") when PACKAGE_MANAGERS[name] do
+        return true
+    end
+    return false
+end
+
+--- Where the user can run a command
+const function terminal(): string
+    return if settings.TERMINAL == "" then "their terminal" else settings.TERMINAL
+end
+
 --- What to tell an agent whose `command` can't run now, or nil when it can
 export function refusal(command: string): string?
     const found = asking_command(command) or return nil
     return nil if not is_away()
 
     const shown = if #found > 120 then `{found:sub(1, 120)}...` else found
-    return `Blocked, and nothing in this command ran: \`{shown}\` can open a password dialog on the computer's screen. No monitor is on, `
-        .. "so the user is away and can't answer it. Commands that only read can ask too, as `firewall-cmd --list-all` does.\n"
-        .. "Get the answer without elevated rights, or leave this step out and tell the user what it was for. Don't look for another "
-        .. "way to run it. Anything else in the command can run without this part."
+    const lines = {
+        `Blocked, and nothing in this command ran: \`{shown}\` can ask for the user's password. No monitor is on, so they're away and can't `
+            .. "answer a dialog on the computer's screen. Commands that only read can ask too, as `firewall-cmd --list-all` does.",
+        "First check whether you need this at all. If another command gives the answer without elevated rights, use that one.",
+        `If the step does need it, ask the user to run it in {terminal()}. Give the command in a code block they can paste and say `
+            .. "what it's for. Start it with `sudo`, which asks in that terminal (`yay` and `paru` do that by themselves). "
+            .. "Don't put a `!` in front. Do the rest of the work that doesn't depend on it.",
+    }
+    if manages_packages(found) then
+        table.insert(lines, "Don't install the package another way, such as with curl, cargo, npm, pip, or a downloaded binary.")
+    end
+    return table.concat(lines, "\n")
 end

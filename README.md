@@ -72,11 +72,23 @@ Text that was already there passes, and so do quoted phrases, `CLAUDE.md` files,
 comment above the text lets it through. Upstream's wording is no reason for one: text ported from Luau changes too. Upstream's
 comments are otherwise protected, but an agent can correct "field" to "property" in one that's about a table.
 
+### Python and installers
+
+- `python_instead` in `config.luwon` bans `python`, `pip`, and `pipx`. A `Bash` command that runs one is refused, and the agent is told to
+  use what the setting says. `uv run python` still works.
+- `cargo install`, `npm install -g`, and similar commands are refused when pacman or the AUR has the package. An
+  `# allow(other-installer): <why>` comment in the command lets it through. This only happens on a computer with `pacman`.
+
+### Commands for you to run
+
+Claude Code's `!` prefix only works in its terminal. Set `terminal` in `config.luwon` to where you run commands by hand, such as
+`Termux over SSH`, when you use the app. The stop hook then sends an agent back when its reply tells you to type a command with `!`, three times at most.
+
 ### Password dialogs while you're away
 
 `sudo`, `pkexec`, `firewall-cmd`, and similar commands can open a password dialog on the computer's screen. Nobody can answer it when you're
 steering Claude from your phone. While no monitor is on, `hooks/elevation.luwu` refuses a `Bash` command that contains one of them, and
-none of the command runs.
+none of the command runs. The agent is told to ask you to run it yourself in `terminal` and to say what it's for.
 
 - Commands that only read are refused when they can ask. `firewall-cmd --list-all` is one.
 - Commands that never ask still run, such as `sudo -n`, `systemctl --user`, and `systemctl status`.

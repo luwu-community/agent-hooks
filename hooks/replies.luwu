@@ -1,0 +1,126 @@
+--[=[
+    Sends an agent back when its reply tells the user to run a command with `!` in front. That only works in Claude
+    Code's terminal, and a user in the app can't type it. Only runs when `terminal` in `config.luwon` says where the user
+    runs commands.
+]=]
+-- allow-file(ascii): shell syntax, not prose
+-- allow-file(one-field-per-line): the tables are lists of names
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const str = require("@std/str")
+const pending = require("./pending")
+const settings = require("./settings")
+
+--- How many times in a row one agent is sent back
+const MAX_ROUNDS = 3
+--- How much of the end of a transcript is searched for the last reply
+const TAIL_LINES = "40"
+
+--- What Claude Code gives a stop hook
+export type Input = {
+    session_id: string?,
+    agent_id: string?,
+    transcript_path: string?,
+    stop_hook_active: boolean?,
+    last_assistant_message: string?,
+}
+
+--- One block of a message in a transcript
+type Block = {
+    type: string?,
+    text: string?,
+}
+
+--- A reply in a transcript
+type Message = {
+    content: { Block }?,
+}
+
+--- The parts of a transcript's line that this reads
+type Row = {
+    type: string?,
+    message: Message?,
+}
+
+--- Languages of a code block that holds commands
+const SHELL_BLOCKS: { [string]: true? } = {
+    [""] = true, bash = true, sh = true, shell = true, zsh = true, console = true, text = true,
+}
+
+--- Whether `code` is a command with `!` in front. `!ready` in code isn't one, and `ready` has to be a program to count.
+const function is_prefixed(code: string): boolean
+    const spaced = code:find("^%s*!%s+[%w~%./_$]") ~= nil
+    return true if spaced
+
+    const name = code:match("^%s*!([%a][%w_%-%.]*)%f[%s%z]") or return false
+    return process.shell(`command -v '{name}' >/dev/null`).ok
+end
+
+--- The command in `line`, a line outside code blocks, that has `!` in front, or nil
+const function prefixed_in(line: string): string?
+    for code in line:gmatch("`([^`]+)`") when is_prefixed(code) do
+        return code:trim()
+    end
+    return if line:find("^%s*! %l[%w_%-]*%s") then line:trim() else nil
+end
+
+--- The first command in `reply` with `!` in front, or nil
+export function prefixed_command(reply: string): string?
+    local language: string? = nil
+    for _, line in str.splitlines(reply) do
+        if const fence = line:match("^%s*```+%s*([%w_%-]*)") then
+            language = if language then nil else fence
+            continue
+        end
+
+        if language then
+            return line:trim() if SHELL_BLOCKS[language] and is_prefixed(line)
+            continue
+        end
+
+        if const command = prefixed_in(line) then
+            return command
+        end
+    end
+    return nil
+end
+
+--- The text of the last reply in the transcript at `path`
+const function last_reply(path: string): string
+    const ran = process.run({ program = "tail", args = { "-n", TAIL_LINES, path } })
+    return "" if not ran.ok
+
+    local reply = ""
+    for _, line in str.splitlines(ran.stdout) do
+        const parsed, row = pcall(function()
+            return json.decode(line) :: Row
+        end)
+        continue if not parsed or type(row) ~= "table" or row.type ~= "assistant"
+
+        const blocks: { Block } = (if row.message then row.message.content else nil) or {}
+        for _, block in blocks when block.type == "text" do
+            reply = block.text or reply
+        end
+    end
+    return reply
+end
+
+--- What to tell an agent that's finishing with such a command in its reply, or nil
+export function correction(input: Input): string?
+    -- a subagent's reply goes to another agent
+    return nil if settings.TERMINAL == "" or input.agent_id
+
+    const reply = input.last_assistant_message or last_reply(input.transcript_path or "")
+    const command = prefixed_command(reply) or return nil
+
+    const rounds = `{pending.path_for(input)}.replies`
+    const earlier = if input.stop_hook_active then tonumber(fs.file.try_read(rounds) or "") or 0 else 0
+    return nil if earlier >= MAX_ROUNDS
+
+    fs.dir.ensure(pending.STATE, true)
+    fs.writefile(rounds, tostring(earlier + 1))
+    return `Your reply tells the user to run \`{command}\`. They can't use the \`!\` prefix, because they run commands in {settings.TERMINAL}. `
+        .. "Give them the command again in a code block they can paste, with the `!` removed, and say what it's for. "
+        .. "If you can run it yourself and it needs no password or permission from them, run it instead."
+end

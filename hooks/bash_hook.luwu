@@ -1,7 +1,7 @@
 --[=[
     A command doesn't say what it wrote. `pre` therefore remembers the prose in files that already have uncommitted
     changes. `post` then notes the paragraphs that weren't there before. A file with no uncommitted changes is compared
-    with its last commit. `pre` also refuses a command that can ask for a password while the user is away. `hook.sh pre-bash`
+    with its last commit. `pre` also refuses commands that the user doesn't want run. `hook.sh pre-bash`
     and `hook.sh post-bash` run this with the hook's JSON saved to a file.
 ]=]
 const env = require("@std/env")
@@ -19,9 +19,11 @@ const copies = require("@checks/copies/copies")
 const copy_lint = require("@checks/copies/copy_lint")
 const cpp_growth = require("@checks/cpp/cpp_growth")
 const origins = require("@checks/copies/origins")
+const packages = require("./packages")
 const pipeline = require("./pipeline")
 const oversized = require("@checks/copies/oversized")
 const projects = require("@checks/copies/projects")
+const python = require("./python")
 const terms = require("./terms")
 const wording = require("./wording")
 const writes = require("./writes")
@@ -367,10 +369,12 @@ const function run(mode: string, input: Input): { string }
     const command = (if input.tool_input then input.tool_input.command else nil)
         or return {}
     if mode == "pre" then
-        const ran, refusal = pcall(elevation.refusal, command)
-        -- nothing is saved for `post`, because a refused command never runs
-        if ran and type(refusal) == "string" then
-            return { refusal }
+        for _, check in { python.refusal, elevation.refusal, packages.refusal } do
+            const ran, refusal = pcall(check, command)
+            -- nothing is saved for `post`, because a refused command never runs
+            if ran and type(refusal) == "string" then
+                return { refusal }
+            end
         end
     end
     return {
