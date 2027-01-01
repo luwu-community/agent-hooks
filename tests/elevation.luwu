@@ -1,4 +1,4 @@
---- Tests that a command that can ask for a password is refused while no monitor is on, and only then
+--- Tests that a command that can ask for a password is refused while the screen is locked or off, and only then
 -- allow-file(ascii): shell commands, not prose
 const fs = require("@std/fs")
 const json = require("@std/serde/json")
@@ -77,6 +77,12 @@ fs.writefile(
     `return \{\n    seal = "{scratch_home.SEAL}",\n    screens = "{HOME}/screens",\n\}\n`
 )
 
+-- a scratch `loginctl` that says what the file `locked` holds
+fs.dir.ensure(`{HOME}/bin`, true)
+fs.writefile(`{HOME}/bin/loginctl`, `#!/bin/sh\n[ "$1" = show-user ] && echo 2 && exit\ncat {HOME}/locked\n`)
+fs.writefile(`{HOME}/locked`, "no\n")
+process.shell(`chmod +x {HOME}/bin/loginctl`):unwrap()
+
 --- Whether the real hook refuses `command`, and what it says
 const function refused(command: string): (boolean, string)
     const input = `{HOME}/input.json`
@@ -85,7 +91,7 @@ const function refused(command: string): (boolean, string)
         tool_use_id = "test",
         tool_input = { command = command },
     }))
-    const ran = process.shell(`{SETUP}; {HERE}/hooks/hook.sh pre-bash < {input}`)
+    const ran = process.shell(`{SETUP}; PATH={HOME}/bin:$PATH {HERE}/hooks/hook.sh pre-bash < {input}`)
     assert(ran.ok or ran.stderr ~= "", "the hook failed without a message")
     return not ran.ok, ran.stderr
 end
@@ -107,6 +113,9 @@ assert(install:contains("Don't install the package another way"), `no advice abo
 assert(not refused("ls /"), "refused a command that can't ask")
 set_screen("card0-DP-2", "connected", "On")
 assert(not refused("firewall-cmd --list-all"), "refused while a monitor is on")
+fs.writefile(`{HOME}/locked`, "yes\n")
+assert(refused("firewall-cmd --list-all"), "not refused on a locked screen that a monitor shows")
+assert(not refused("ls /"), "refused a command that can't ask, on a locked screen")
 
 fs.removetree(HOME)
 return nil

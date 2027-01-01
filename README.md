@@ -87,7 +87,7 @@ Claude Code's `!` prefix only works in its terminal. Set `terminal` in `config.l
 ### Password dialogs while you're away
 
 `sudo`, `pkexec`, `firewall-cmd`, and similar commands can open a password dialog on the computer's screen. Nobody can answer it when you're
-steering Claude from your phone. While no monitor is on, `hooks/elevation.luwu` refuses a `Bash` command that contains one of them, and
+steering Claude from your phone. While the screen is locked or no monitor is on, `hooks/elevation.luwu` refuses a `Bash` command that contains one of them, and
 none of the command runs. The agent is told to ask you to run it yourself in `terminal` and to say what it's for.
 
 - Commands that only read are refused when they can ask. `firewall-cmd --list-all` is one.
@@ -95,8 +95,9 @@ none of the command runs. The agent is told to ask you to run it yourself in `te
 - The hook looks inside substitutions, heredocs given to a shell, `bash -c`, and wrappers like `timeout` and `xargs`. Script files and what
   other programs start aren't checked.
 
-The list of programs is at the top of `hooks/elevation.luwu`. A monitor is on when Linux lists it as connected and powered in
-`/sys/class/drm`. A computer that lists no monitors is never treated as unattended.
+The list of programs is at the top of `hooks/elevation.luwu`. `loginctl` says whether the screen is locked. That covers a
+monitor that sleeps, because Linux can list it as on. A monitor is on when it's connected and powered in `/sys/class/drm`. A computer that
+lists no monitors and has no locked screen is never treated as unattended.
 
 ### Luwu branches and their pipeline files
 

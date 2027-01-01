@@ -5,6 +5,7 @@
 -- allow-file(ascii): command names and patterns, not prose
 -- allow-file(one-field-per-line): the tables are lists of program names
 const fs = require("@std/fs")
+const process = require("@std/process")
 const settings = require("./settings")
 const shell = require("./shell")
 
@@ -95,11 +96,14 @@ export function asking_command(text: string): string?
     return nil
 end
 
---[=[
-    Whether nobody can be at the computer, because none of its monitors is on. A computer that lists no monitors at all
-    doesn't say, and then this is false.
-]=]
-export function is_away(): boolean
+--- Whether the user's desktop is locked. This is false when systemd's login manager doesn't say.
+const function is_locked(): boolean
+    const ran = process.shell([[loginctl show-session "$(loginctl show-user "$(id -u)" -p Display --value)" -p LockedHint --value]])
+    return ran.ok and ran.stdout:trim() == "yes"
+end
+
+--- Whether none of the computer's monitors is on. A computer that lists no monitors at all doesn't say, and then this is false.
+const function is_dark(): boolean
     return false if not fs.path.exists(settings.SCREENS)
 
     local found_any = false
@@ -133,6 +137,14 @@ const function terminal(): string
     return if settings.TERMINAL == "" then "their terminal" else settings.TERMINAL
 end
 
+--[=[
+    Whether nobody is at the computer. The lock is what tells for a monitor that sleeps, because Linux can list that
+    monitor as on.
+]=]
+export function is_away(): boolean
+    return is_locked() or is_dark()
+end
+
 --- What to tell an agent whose `command` can't run now, or nil when it can
 export function refusal(command: string): string?
     const found = asking_command(command) or return nil
@@ -140,7 +152,7 @@ export function refusal(command: string): string?
 
     const shown = if #found > 120 then `{found:sub(1, 120)}...` else found
     const lines = {
-        `Blocked, and nothing in this command ran: \`{shown}\` can ask for the user's password. No monitor is on, so they're away and can't `
+        `Blocked, and nothing in this command ran: \`{shown}\` can ask for the user's password. The screen is locked or off, so they're away and can't `
             .. "answer a dialog on the computer's screen. Commands that only read can ask too, as `firewall-cmd --list-all` does.",
         "First check whether you need this at all. If another command gives the answer without elevated rights, use that one.",
         `If the step does need it, ask the user to run it in {terminal()}. Give the command in a code block they can paste and say `
