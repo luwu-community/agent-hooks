@@ -1,0 +1,189 @@
+--[=[
+    Splits shell text into the commands it runs. It knows quotes, comments, substitutions, subshells, and heredocs, and
+    expands nothing.
+]=]
+-- allow-file(ascii): shell syntax, not prose
+
+--- One command of a shell script
+export class Command
+    --- the program and its arguments; the quotes around them are gone
+    words: { string } = {}
+    --- the heredoc it reads
+    input = ""
+end
+
+--- A heredoc whose text starts on the next line
+type Heredoc = {
+    delimiter: string,
+    command: Command,
+}
+
+--- What ends a command
+const SEPARATORS: { [string]: true? } = { [";"] = true, ["&"] = true, ["|"] = true, ["\n"] = true, [")"] = true }
+
+class Reader(private const text: string)
+    private at = 1
+    private commands: { Command } = {}
+    private command = Command {}
+    --- the word being read, or nil between words
+    private word: string? = nil
+    private heredocs: { Heredoc } = {}
+
+    private function add(self, part: string)
+        self.word = (self.word or "") .. part
+    end
+
+    private function end_word(self)
+        if const word = self.word then
+            table.insert(self.command.words, word)
+        end
+        self.word = nil
+    end
+
+    private function end_command(self)
+        self:end_word()
+        if #self.command.words > 0 then
+            table.insert(self.commands, self.command)
+        end
+        self.command = Command {}
+    end
+
+    --- Moves past the next `mark` and gives the text before it
+    private function up_to(self, mark: string): string
+        const found = self.text:find(mark, self.at, true) or #self.text + 1
+        const passed = self.text:sub(self.at, found - 1)
+        self.at = found + #mark
+        return passed
+    end
+
+    --- Reads the commands of a substitution or a subshell, up to `closer`
+    private function nested(self, closer: string)
+        const command, word = self.command, self.word
+        self.command = Command {}
+        self.word = nil
+        self:read(closer)
+        self.command = command
+        self.word = word
+    end
+
+    private function double_quoted(self)
+        self:add("")
+        while self.at <= #self.text do
+            const char = self.text:sub(self.at, self.at)
+            self.at += 1
+            break if char == "\""
+
+            if char == "\\" then
+                self:add(self.text:sub(self.at, self.at))
+                self.at += 1
+            elseif not self:substitution(char) then
+                self:add(char)
+            end
+        end
+    end
+
+    --- Reads a substitution that starts with `char`, which is already passed. Gives whether there was one.
+    private function substitution(self, char: string): boolean
+        if char == "`" then
+            self:nested("`")
+            self:add("")
+            return true
+        end
+
+        const opens = char == "$" and self.text:sub(self.at, self.at) == "("
+        return false if not opens
+
+        self.at += 1
+        self:nested(")")
+        self:add("")
+        return true
+    end
+
+    --- Notes the heredoc whose `<<` was just passed
+    private function heredoc(self)
+        const _, last, delimiter = self.text:find("^%-?[ \t]*([^%s;|&()<>]+)", self.at)
+        return if not last
+
+        self.at = last + 1
+        table.insert(self.heredocs, {
+            delimiter = (tostring(delimiter):gsub("[\"'\\]", "")),
+            command = self.command,
+        })
+    end
+
+    --- Moves past the text of the heredocs that start on this line
+    private function heredoc_texts(self)
+        for _, heredoc in self.heredocs do
+            const first = self.at
+            local last = first
+            while self.at <= #self.text do
+                const line = self:up_to("\n")
+                break if line:trim() == heredoc.delimiter
+
+                last = self.at
+            end
+            heredoc.command.input = self.text:sub(first, last - 1)
+        end
+        self.heredocs = {}
+    end
+
+    --- Reads one character that means the same wherever a word can be
+    private function read_character(self, char: string)
+        if char == "'" then
+            self:add(self:up_to("'"))
+        elseif char == "\"" then
+            self:double_quoted()
+        elseif char == "\\" then
+            const escaped = self.text:sub(self.at, self.at)
+            self.at += 1
+            if escaped ~= "\n" then
+                self:add(escaped)
+            end
+        elseif char == "(" then
+            self:end_command()
+            self:nested(")")
+        elseif char is " " | "\t" then
+            self:end_word()
+        elseif not self:substitution(char) then
+            self:add(char)
+        end
+    end
+
+    --- Reads commands up to `closer`, or to the end of the text
+    private function read(self, closer: string?)
+        while self.at <= #self.text do
+            const char = self.text:sub(self.at, self.at)
+            self.at += 1
+            break if char == closer
+
+            if SEPARATORS[char] then
+                self:end_command()
+                if char == "\n" then
+                    self:heredoc_texts()
+                end
+            elseif char == "#" and self.word == nil then
+                self:up_to("\n")
+                self.at -= 1
+            elseif char == "<" and self.text:find("^<[^<]", self.at) then
+                self.at += 1
+                self:end_word()
+                self:heredoc()
+            elseif char == "<" and self.text:find("^<<", self.at) then
+                self.at += 2
+            else
+                self:read_character(char)
+            end
+        end
+        self:end_command()
+    end
+
+    public function all(self): { Command }
+        self:read()
+        return self.commands
+    end
+end
+
+--- The commands in `text`. Substitutions and subshells count too.
+export function commands(text: string): { Command }
+    return Reader(text):all()
+end

@@ -1,0 +1,197 @@
+--[=[
+    Refuses commands that can ask for the user's password while nobody is at the computer. The dialog opens on its
+    screen, and a user on their phone can't answer it.
+]=]
+-- allow-file(ascii): command names and patterns, not prose
+-- allow-file(one-field-per-line): the tables are lists of program names
+const fs = require("@std/fs")
+const settings = require("./settings")
+const shell = require("./shell")
+
+--- A program's arguments
+type Arguments = { string }
+
+--- Patterns that match a whole argument
+type Patterns = { string }
+
+--- Any argument at all, or none
+const ALWAYS: Patterns = {}
+
+--- The arguments that make each program ask for a password
+const ASKS: { [string]: Patterns? } = {
+    pkexec = ALWAYS, run0 = ALWAYS, su = ALWAYS, doas = ALWAYS, sudoedit = ALWAYS, visudo = ALWAYS,
+    kdesu = ALWAYS, gksu = ALWAYS, gksudo = ALWAYS,
+    -- firewalld asks even for a command that only reads, such as `--list-all`
+    ["firewall-cmd"] = ALWAYS, ["firewall-config"] = ALWAYS,
+    ["systemd-run"] = ALWAYS,
+    systemctl = {
+        "start", "stop", "restart", "try%-restart", "reload.*", "enable", "disable", "reenable", "mask", "unmask", "preset.*",
+        "daemon%-.*", "kill", "set%-.*", "unset%-.*", "edit", "revert", "link", "isolate", "reset%-failed", "clean", "freeze", "thaw",
+        "reboot", "poweroff", "halt", "kexec", "suspend.*", "hibernate", "hybrid%-sleep",
+    },
+    hostnamectl = { "set%-.*" },
+    localectl = { "set%-.*" },
+    timedatectl = { "set%-.*" },
+    loginctl = { "enable%-linger", "disable%-linger", "lock%-sessions", "unlock%-sessions", "attach", "flush%-devices" },
+    networkctl = { "up", "down", "renew", "reconfigure", "reload", "forcerenew" },
+    resolvectl = { "flush%-caches", "reset%-.*", "revert", "dns", "domain", "default%-route", "show%-cache", "show%-server%-state" },
+    nmcli = { "up", "down", "add", "modify", "delete", "connect", "disconnect", "reload", "on", "off" },
+    udisksctl = { "mount", "unmount", "unlock", "lock", "power%-off", "loop%-setup", "loop%-delete" },
+    flatpak = { "install", "uninstall", "remove", "update", "upgrade", "remote%-add", "remote%-modify", "remote%-delete" },
+    pkcon = { "install.*", "remove", "update", "upgrade.*", "refresh" },
+    fwupdmgr = { "update", "upgrade", "install", "downgrade" },
+    yay = { "%-S[^sigl]*", "%-R.*", "%-U.*" },
+    paru = { "%-S[^sigl]*", "%-R.*", "%-U.*" },
+    makepkg = { "%-%a*[si]%a*", "%-%-syncdeps", "%-%-install" },
+}
+
+--- Arguments with which none of these programs ask
+const NEVER_ASKS: { [string]: true? } = { ["--user"] = true, ["--no-ask-password"] = true, ["--help"] = true, ["--version"] = true }
+
+--- Programs that run the command in their arguments
+const RUNS_ARGUMENTS: { [string]: true? } = {
+    timeout = true, nohup = true, nice = true, ionice = true, time = true, env = true, command = true, exec = true, xargs = true,
+    setsid = true, stdbuf = true, builtin = true, find = true, watch = true, unbuffer = true, ["systemd-run"] = true,
+    ["systemd-inhibit"] = true,
+}
+
+--- Programs that run the text after their `-c`
+const SHELLS: { [string]: true? } = { sh = true, bash = true, zsh = true, dash = true, fish = true, script = true }
+
+--- Words of the shell's syntax that a command can follow
+const KEYWORDS: { [string]: true? } = {
+    ["if"] = true, ["then"] = true, ["elif"] = true, ["else"] = true, ["while"] = true, ["until"] = true, ["do"] = true,
+    ["!"] = true, ["{"] = true,
+}
+
+--- How many shells inside shells are read
+const DEEPEST = 4
+
+--- Sudo's options that take the next argument as their value
+const SUDO_VALUE = "^%-%a*[ugphCDRTUrt]$"
+--- Sudo's options that make it fail instead of asking, or do nothing that needs a password
+const SUDO_QUIET: { string } = { "^%-[AbEHiPSsk]*n", "^%-%-non%-interactive$", "^%-[VkK]$", "^%-%-version$", "^%-%-help$" }
+
+--- Whether sudo may ask for a password. Sudo's options end at the command it runs.
+const function sudo_asks(arguments: Arguments): boolean
+    local index = 1
+    while index <= #arguments and arguments[index]:startswith("-") do
+        for _, quiet in SUDO_QUIET when arguments[index]:find(quiet) do
+            return false
+        end
+        index += if arguments[index]:find(SUDO_VALUE) then 2 else 1
+    end
+    return true
+end
+
+--- Whether the program `name` may ask for a password when it gets `arguments`
+const function asks(name: string, arguments: Arguments): boolean
+    return sudo_asks(arguments) if name == "sudo"
+
+    const patterns = ASKS[name] or return false
+    for _, argument in arguments when NEVER_ASKS[argument] do
+        return false
+    end
+    return true if patterns == ALWAYS
+
+    -- a bare `yay` or `paru` upgrades the system
+    const upgrades = #arguments == 0 and name is "yay" | "paru"
+    return true if upgrades
+
+    for _, pattern in patterns do
+        for _, argument in arguments when argument:find(`^{pattern}$`) do
+            return true
+        end
+    end
+    return false
+end
+
+--- Where the program is in `words`. Variables and the shell's keywords can come before it.
+const function program_index(words: { string }): number
+    local index = 1
+    while index < #words and (KEYWORDS[words[index]] or words[index]:find("^[%a_][%w_]*=")) do
+        index += 1
+    end
+    return index
+end
+
+--- The shell text that the program `name` runs. It comes from an argument or a heredoc.
+const function inner_script(name: string, arguments: Arguments, input: string): string?
+    return table.concat(arguments, " ") if name == "eval"
+    return nil if not SHELLS[name]
+
+    for index, argument in arguments when argument:find("^%-%a*c$") do
+        return arguments[index + 1]
+    end
+    return input
+end
+
+--- The part of `command` that may ask for a password, or nil
+const function asking_part(command: shell.Command, depth: number): string?
+    const words = command.words
+    const first = program_index(words)
+    const program = words[first]:match("[^/]*$") or ""
+    -- `command -v sudo` only looks the program up
+    const looks_up = program == "command" and words[first + 1] is "-v" | "-V"
+    const last = if RUNS_ARGUMENTS[program] and not looks_up then #words else first
+    for index = first, last do
+        const name = words[index]:match("[^/]*$") or ""
+        const arguments = table.move(words, index + 1, #words, 1, {}) -- copies the words after the program
+        if asks(name, arguments) then
+            return table.concat(words, " ", index)
+        end
+
+        const script = inner_script(name, arguments, command.input) or continue
+        if const found = asking(script, depth + 1) then
+            return found
+        end
+    end
+    return nil
+end
+
+--- The command in `text` that may ask for a password, or nil
+final function asking(text: string, depth: number): string?
+    return nil if depth > DEEPEST
+
+    for _, command in shell.commands(text) when const found = asking_part(command, depth) do
+        return found
+    end
+    return nil
+end
+
+--- The command in the shell text `text` that may ask for a password, or nil
+export function asking_command(text: string): string?
+    return asking(text, 1)
+end
+
+--[=[
+    Whether nobody can be at the computer, because none of its monitors is on. A computer that lists no monitors at all
+    doesn't say, and then this is false.
+]=]
+export function is_away(): boolean
+    return false if not fs.path.exists(settings.SCREENS)
+
+    local found_any = false
+    for
+        _, path in fs.dir.from(settings.SCREENS):list()
+        when const status = fs.file.try_read(`{path}/status`)
+    do
+        found_any = true
+        const power = fs.file.try_read(`{path}/dpms`) or ""
+        const is_on = status:trim() == "connected" and power:trim() == "On"
+        return false if is_on
+    end
+    return found_any
+end
+
+--- What to tell an agent whose `command` can't run now, or nil when it can
+export function refusal(command: string): string?
+    const found = asking_command(command) or return nil
+    return nil if not is_away()
+
+    const shown = if #found > 120 then `{found:sub(1, 120)}...` else found
+    return `Blocked, and nothing in this command ran: \`{shown}\` can open a password dialog on the computer's screen. No monitor is on, `
+        .. "so the user is away and can't answer it. Commands that only read can ask too, as `firewall-cmd --list-all` does.\n"
+        .. "Get the answer without elevated rights, or leave this step out and tell the user what it was for. Don't look for another "
+        .. "way to run it. Anything else in the command can run without this part."
+end

@@ -10,6 +10,9 @@ return {
     -- the folder for temporary files that the stop hook checks
     temp = "/tmp",
 
+    -- the folder where Linux lists the monitors, which shows whether anyone can answer a password dialog
+    screens = "/sys/class/drm",
+
     -- the saved record of who wrote each sentence, which can't be made again
     records = "~/.local/share/agent-hooks",
 

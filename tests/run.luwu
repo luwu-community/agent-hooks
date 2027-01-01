@@ -1,4 +1,5 @@
 --- Runs every test of the hooks. Each file raises on the first thing that's wrong.
+require("./elevation")
 require("./leftovers")
 require("./origins")
 require("./pipeline")

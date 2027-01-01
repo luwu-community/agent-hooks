@@ -19,7 +19,11 @@ case "${1:-edit}" in
         "$seal" "$dir/edit_hook.luwu" "$input" >/dev/null
         [ $? -eq 2 ] && exit 2
         ;;
-    pre-bash) "$seal" "$dir/bash_hook.luwu" pre "$input" >/dev/null 2>&1 ;;
+    pre-bash)
+        # an error in the hook itself stays out of the agent's way
+        said=$("$seal" "$dir/bash_hook.luwu" pre "$input" 2>&1 >/dev/null)
+        [ $? -eq 2 ] && printf '%s\n' "$said" >&2 && exit 2
+        ;;
     post-bash)
         "$seal" "$dir/bash_hook.luwu" post "$input"
         [ $? -eq 2 ] && exit 2

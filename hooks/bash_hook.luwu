@@ -1,8 +1,8 @@
 --[=[
     A command doesn't say what it wrote. `pre` therefore remembers the prose in files that already have uncommitted
     changes. `post` then notes the paragraphs that weren't there before. A file with no uncommitted changes is compared
-    with its last commit. `hook.sh pre-bash` and
-    `hook.sh post-bash` run this with the hook's JSON saved to a file.
+    with its last commit. `pre` also refuses a command that can ask for a password while the user is away. `hook.sh pre-bash`
+    and `hook.sh post-bash` run this with the hook's JSON saved to a file.
 ]=]
 const env = require("@std/env")
 const fs = require("@std/fs")
@@ -11,6 +11,7 @@ const process = require("@std/process")
 const config = require("@checks/shared/config")
 const extract = require("@checks/prose/extract")
 const pending = require("./pending")
+const elevation = require("./elevation")
 const leftovers = require("./leftovers")
 const native = require("@checks/prose/native")
 const cpp_lint = require("@checks/cpp/cpp_lint")
@@ -365,6 +366,13 @@ end
 const function run(mode: string, input: Input): { string }
     const command = (if input.tool_input then input.tool_input.command else nil)
         or return {}
+    if mode == "pre" then
+        const ran, refusal = pcall(elevation.refusal, command)
+        -- nothing is saved for `post`, because a refused command never runs
+        if ran and type(refusal) == "string" then
+            return { refusal }
+        end
+    end
     return {
         for _, check in { check_branches, check_temporary_files, check_files } do
             -- a check that fails leaves the others in place

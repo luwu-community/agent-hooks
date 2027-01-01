@@ -1,0 +1,109 @@
+--- Tests that a command that can ask for a password is refused while no monitor is on, and only then
+-- allow-file(ascii): shell commands, not prose
+const fs = require("@std/fs")
+const json = require("@std/serde/json")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const elevation = require("@hooks/elevation")
+const scratch_home = require("./scratch_home")
+
+const ASKS: { string } = {
+    "firewall-cmd --list-all",
+    "timeout 10 firewall-cmd --state; echo done",
+    "z=$(timeout 10 firewall-cmd --get-default-zone 2>&1)",
+    "for z in $(firewall-cmd --get-active-zones | awk '{print $1}'); do echo $z; done",
+    "echo \"zone: $(firewall-cmd --get-default-zone)\"",
+    "echo `pkexec id`",
+    "sudo pacman -S foo",
+    "cd /tmp && sudo -u root ls",
+    "sudo env -n ls",
+    "echo secret | sudo -S ls",
+    "/usr/bin/sudo ls",
+    "FOO=1 sudo ls",
+    "if sudo true; then ls; fi",
+    "(cd /; sudo ls)",
+    "ls | xargs sudo rm",
+    "bash -c 'sudo ls'",
+    "systemd-run --user --scope -q zsh -c 'pkexec ls'",
+    "script -qc \"sudo ls\" /dev/null",
+    "bash <<'EOF'\nsudo ls\nEOF",
+    "cat <<'EOF' > notes.txt\ntext\nEOF\nsudo ls",
+    "systemctl restart sshd",
+    "systemctl daemon-reload",
+    "systemd-run ls",
+    "flatpak install foo",
+    "yay", "yay -Syu", "paru -S foo", "makepkg -si",
+    "ls \\\n  && sudo ls",
+    "ls # it's fine\nsudo ls",
+}
+const NEVER_ASKS: { string } = {
+    "sudo -n ls /efi",
+    "sudo -u root -n ls",
+    "sudo -nu root ls",
+    "systemctl --user restart foo",
+    "systemctl is-active firewalld",
+    "systemctl status sshd",
+    "systemctl --no-ask-password restart foo",
+    "systemd-run --user --scope -q ls",
+    "command -v sudo pkexec",
+    "pgrep -a -x firewall-cmd",
+    "rg 'sudo |pkexec' notes.md",
+    "echo 'run sudo ls'; echo \"or pkexec ls\"",
+    "cat <<'EOF' > notes.md\nsudo ls\nfirewall-cmd --state\nEOF",
+    "git commit -m \"docs: say when sudo asks\"",
+    "ls # sudo ls",
+    "ssh server sudo ls",
+    "cat <<< sudo",
+    "yay -Ss foo", "yay -Qi foo", "pacman -Si foo",
+    "flatpak install --user foo",
+    "makepkg --printsrcinfo",
+    "firewall-cmd --version",
+    "", "'", "\"$(", "<<", "`",
+}
+
+for _, command in ASKS do
+    assert(elevation.asking_command(command), `this can ask for a password: {command}`)
+end
+for _, command in NEVER_ASKS do
+    const found = elevation.asking_command(command)
+    assert(found == nil, `this never asks for a password: {command}\nfound: {found}`)
+end
+
+const HERE = fs.path.cwd()
+const HOME = `{config.HOME}/.cache/elevation-tests-{math.random(1, 1e9)}`
+const SETUP = scratch_home.setup(HOME)
+fs.writefile(
+    `{HOME}/config.luwon`,
+    `return \{\n    seal = "{scratch_home.SEAL}",\n    screens = "{HOME}/screens",\n\}\n`
+)
+
+--- Whether the real hook refuses `command`, and what it says
+const function refused(command: string): (boolean, string)
+    const input = `{HOME}/input.json`
+    fs.writefile(input, json.encode({
+        cwd = HOME,
+        tool_use_id = "test",
+        tool_input = { command = command },
+    }))
+    const ran = process.shell(`{SETUP}; {HERE}/hooks/hook.sh pre-bash < {input}`)
+    assert(ran.ok or ran.stderr ~= "", "the hook failed without a message")
+    return not ran.ok, ran.stderr
+end
+
+const function set_screen(name: string, status: string, power: string)
+    fs.dir.ensure(`{HOME}/screens/{name}`, true)
+    fs.writefile(`{HOME}/screens/{name}/status`, `{status}\n`)
+    fs.writefile(`{HOME}/screens/{name}/dpms`, `{power}\n`)
+end
+
+assert(not refused("sudo ls"), "refused on a computer that lists no monitors")
+set_screen("card0-DP-1", "disconnected", "On")
+set_screen("card0-DP-2", "connected", "Off")
+const blocked, said = refused("cd /; firewall-cmd --list-all")
+assert(blocked and said:contains("firewall-cmd --list-all"), `not refused while away: {said}`)
+assert(not refused("ls /"), "refused a command that can't ask")
+set_screen("card0-DP-2", "connected", "On")
+assert(not refused("firewall-cmd --list-all"), "refused while a monitor is on")
+
+fs.removetree(HOME)
+return nil
